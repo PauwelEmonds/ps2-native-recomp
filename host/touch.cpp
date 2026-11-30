@@ -306,8 +306,11 @@ bool event(const SDL_Event &e, int w, int h) {
     case SDL_FINGERDOWN: finger_down(e.tfinger.fingerId, e.tfinger.x * g_w, e.tfinger.y * g_h); return true;
     case SDL_FINGERMOTION: finger_move(e.tfinger.fingerId, e.tfinger.x * g_w, e.tfinger.y * g_h); return true;
     case SDL_FINGERUP: finger_up(e.tfinger.fingerId); return true;
+#ifndef __ANDROID__
     // PS2_TOUCH=1 on a computer: the left mouse button is a finger (window pixels: SDL's mouse coordinates are in window points,
-    // the same on most displays; a scaled display only shifts where a press lands a little)
+    // the same on most displays; a scaled display only shifts where a press lands a little). Not on Android: fingers come as finger
+    // events there, and a mouse is most likely the touchpad of a DualSense or DualShock 4, which Android makes a pointer, so a press
+    // on it would press whichever on-screen button lies under that pointer.
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP:
         if (e.button.which == SDL_TOUCH_MOUSEID || e.button.button != SDL_BUTTON_LEFT) return false;
@@ -318,6 +321,7 @@ bool event(const SDL_Event &e, int w, int h) {
         if (e.motion.which == SDL_TOUCH_MOUSEID || !(e.motion.state & SDL_BUTTON_LMASK)) return false;
         finger_move(kMouseFinger, static_cast<float>(e.motion.x), static_cast<float>(e.motion.y));
         return true;
+#endif
     default: return false;
     }
 }

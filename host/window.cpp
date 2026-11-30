@@ -298,8 +298,17 @@ void open_pad(int device) {
     for (int port = 0; port < 2; ++port)
         if (!g_pads[port]) {
             g_pads[port] = SDL_GameControllerOpen(device);
-            if (g_pads[port]) std::fprintf(stderr, "[pad] %s (%s) in port %d\n", or_unknown(SDL_GameControllerName(g_pads[port])), pad_kind(g_pads[port]), port + 1);
-            else std::fprintf(stderr, "[pad] cannot open controller %d: %s\n", device, SDL_GetError());
+            if (g_pads[port]) {
+                std::fprintf(stderr, "[pad] %s (%s) in port %d\n", or_unknown(SDL_GameControllerName(g_pads[port])), pad_kind(g_pads[port]), port + 1);
+                // the player lights (DualSense) and the light bar (DualSense, DualShock 4) say the port: blue for 1, red for 2, as a PS4 does
+                SDL_GameControllerSetPlayerIndex(g_pads[port], port);
+                if (SDL_GameControllerHasLED(g_pads[port])) {
+                    if (port == 0) SDL_GameControllerSetLED(g_pads[port], 0, 0, 64);
+                    else SDL_GameControllerSetLED(g_pads[port], 64, 0, 0);
+                }
+            } else {
+                std::fprintf(stderr, "[pad] cannot open controller %d: %s\n", device, SDL_GetError());
+            }
             return;
         }
     std::fprintf(stderr, "[pad] %s is not used: both ports have a controller\n", or_unknown(SDL_GameControllerNameForIndex(device)));
@@ -800,6 +809,9 @@ void poll_port(int port) {
             select_combo[port] = false;
         }
         if (select_to_game || static_cast<Sint32>(select_tap_until[port] - now) > 0) pressed |= kSelect;
+        // a press on the touchpad of a DualSense or DualShock 4 is Select too, as in the PS2 games on a PS4 (SDL reports it where its
+        // HIDAPI driver runs the controller: Windows, macOS, Linux)
+        if (SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_TOUCHPAD)) pressed |= kSelect;
         if (sel && st) pressed &= ~kStart;
         const auto trigger = [&](SDL_GameControllerAxis a, std::uint16_t bit, std::uint8_t &pressure) {
             const int v = SDL_GameControllerGetAxis(pad, a);
@@ -1895,6 +1907,11 @@ bool open_window(bool fullscreen) {
     g_beep_on = no_beep.empty() || no_beep == "0";
     g_pad_log = !pad_log.empty() && pad_log != "0";
     if (!script.empty()) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    // A DualSense or DualShock 4 on Bluetooth takes rumble and a light bar colour only in its extended reports, which SDL's HIDAPI
+    // driver (Windows, macOS, Linux) switches to with these; on a USB cable they work anyway. (On Android the controller goes
+    // through the system's own input layer and these do nothing.)
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, "1");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;

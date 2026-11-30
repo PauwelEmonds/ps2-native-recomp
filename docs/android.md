@@ -51,6 +51,12 @@ in its menus and ollies when cross is let go). A game controller (Bluetooth or U
 keyboard (`keys.ini`) works too; the touch controls hide while one is used and come back at the next touch. On a computer
 `PS2_TOUCH=1` shows them, with the left mouse button as the finger.
 
+A DualSense (PS5) or DualShock 4 works as the PS2 controller it looks like: cross, circle, square and triangle where they are,
+L2 and R2 pressed as far as the trigger is, Create/Share as Select, the PS button opens the quick menu, and the game's rumble
+goes to it. Its light bar is blue in port 1 and red in port 2, and on a computer (where SDL's HIDAPI driver runs it, Bluetooth
+included) a press on the touchpad is Select as well. Android makes the touchpad a mouse pointer; the app ignores its presses, so
+they do not press the on-screen buttons.
+
 The app asks for the screen's fastest refresh (GameActivity.java): a PAL game's 50 pictures a second on a 60 Hz screen show
 every fifth picture twice as long, ten jerks a second; at 120 Hz they stay 17 or 25 ms. `PS2_REFRESH=60` asks for 60 Hz instead.
 
