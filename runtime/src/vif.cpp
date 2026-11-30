@@ -7,6 +7,7 @@
 #include "vu_micro.hpp"
 
 #include "ps2/state.hpp"
+#include "ps2/system.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -629,7 +630,40 @@ void describe_vu1() {
 
 // `count` words, not quadwords: the 64 bits of a DMA tag that a chain with the tag transfer enabled sends ahead of its data are two
 // words, and a command waiting for data (an UNPACK that spans several tags) takes exactly those two.
+// PS2_VIF1_DUMP=<first frame>,<last frame>,<file>: every word VIF1 is given in those frames goes to the file, as it comes (little
+// endian, no headers), each frame preceded by the two words 0x46524D45 ("EMRF") and the frame number. For taking a game's VU1
+// packets apart (tools/vif1dump.py). Use it with PS2_NO_VU_THREAD=1, so that the words are counted to the frame they belong to.
+void dump_vif1(const std::uint32_t *words, std::uint32_t count) {
+    static std::FILE *file = nullptr;
+    static unsigned long long first = 0, last = 0, marked = ~0ull;
+    static const bool on = [] {
+        const char *spec = std::getenv("PS2_VIF1_DUMP");
+        char path[512] = {};
+        if (!spec || std::sscanf(spec, "%llu,%llu,%511s", &first, &last, path) != 3) return false;
+        file = std::fopen(path, "wb");
+        if (file) std::fprintf(stderr, "[vif1] the words of frames %llu to %llu go to %s (PS2_VIF1_DUMP)\n", first, last, path);
+        return file != nullptr;
+    }();
+    if (!on) return;
+    const unsigned long long frame = frames_run();
+    if (frame < first || frame > last) {
+        if (frame > last && file) {
+            std::fclose(file);
+            file = nullptr;
+        }
+        return;
+    }
+    if (!file) return;
+    if (marked != frame) {
+        const std::uint32_t mark[2] = {0x46524D45u, static_cast<std::uint32_t>(frame)};
+        std::fwrite(mark, 4, 2, file);
+        marked = frame;
+    }
+    std::fwrite(words, 4, count, file);
+}
+
 void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
+    if (unit == 1 && !on_vu_thread()) dump_vif1(words, count);
     if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, count, 0, words, count * 4);
     Unit &u = state(unit);
     g_hist[hist_index(unit)].received += count;
