@@ -251,3 +251,44 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
+
+// ---- The fast Sharp look (PS2_BLIT_FAST; on by default on Android): the same Catmull-Rom enlargement, but from a texture the picture was
+// copied into first (fs_prep, one PS2 pixel a fragment, at the picture's own size), read with the graphics chip's own bilinear filtering.
+// The middle two of the four weights per axis are both positive, so their sum read at the point between the two pixels that splits it
+// in their proportion is one bilinear lookup: 3 x 3 lookups instead of 4 x 4 reads from a storage buffer, which a phone's chip (Mali)
+// does much faster. No sharpening on top and no edge smoothing (the cubic itself keeps text and edges crisp).
+@group(1) @binding(0) var scene_tex: texture_2d<f32>;
+@group(1) @binding(1) var scene_smp: sampler;
+
+@fragment
+fn fs_prep(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(scene_texel(i32(pos.x), i32(pos.y)), 1.0);
+}
+
+fn tap(x: f32, y: f32) -> vec3<f32> {
+    return textureSampleLevel(scene_tex, scene_smp, vec2<f32>(x, y), 0.0).rgb;
+}
+
+@fragment
+fn fs_fast(in: VertexOut) -> @location(0) vec4<f32> {
+    let size = vec2<f32>(f32(blit.width), f32(blit.height));
+    let p = in.uv * size - 0.5;
+    let o = floor(p);
+    let f = p - o;
+    let wx = catmull_rom(f.x);
+    let wy = catmull_rom(f.y);
+    let mx = wx.y + wx.z;
+    let my = wy.y + wy.z;
+    // texture coordinates of pixel o - 1, of the point between o and o + 1, and of pixel o + 2 (pixel k's centre is at k + 0.5)
+    let x0 = (o.x - 0.5) / size.x;
+    let x1 = (o.x + 0.5 + wx.z / mx) / size.x;
+    let x2 = (o.x + 2.5) / size.x;
+    let y0 = (o.y - 0.5) / size.y;
+    let y1 = (o.y + 0.5 + wy.z / my) / size.y;
+    let y2 = (o.y + 2.5) / size.y;
+    let r0 = tap(x0, y0) * wx.x + tap(x1, y0) * mx + tap(x2, y0) * wx.w;
+    let r1 = tap(x0, y1) * wx.x + tap(x1, y1) * mx + tap(x2, y1) * wx.w;
+    let r2 = tap(x0, y2) * wx.x + tap(x1, y2) * mx + tap(x2, y2) * wx.w;
+    let c = r0 * wy.x + r1 * my + r2 * wy.w;
+    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}

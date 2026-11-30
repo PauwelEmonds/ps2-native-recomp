@@ -88,6 +88,30 @@ WGPURenderPipeline g_blit = nullptr;
 // with g_blit into two textures of the window's size after every timed present of a PS2_GPU_PROFILE window run; the bytes are compared
 // and a line "[blit-check]" says how many window pixels differ (a measuring aid for changes to blit.wgsl: they must give the same pixels)
 WGPURenderPipeline g_blit_ref = nullptr;
+// The fast Sharp look (fs_prep / fs_fast in blit.wgsl): the picture copied into a texture at its own size, then enlarged with the chip's
+// bilinear lookups. On by default on Android (PS2_BLIT_FAST=0 turns it off; =1 turns it on elsewhere), for the Sharp look without edge smoothing.
+WGPURenderPipeline g_blit_fast = nullptr, g_blit_prep = nullptr;
+WGPUBindGroupLayout g_blit_tex_layout = nullptr;
+WGPUSampler g_blit_sampler = nullptr;
+WGPUTexture g_scene_tex = nullptr;
+WGPUTextureView g_scene_view = nullptr;
+WGPUBindGroup g_blit_tex_group = nullptr;
+std::uint32_t g_scene_w = 0, g_scene_h = 0;
+std::uint32_t g_blit_seen[8] = {};  // the last words written to g_blit_params (picture size 0/1, window part 5/6, look 7), for encode_present
+void note_blit(const std::uint32_t *words, std::size_t first, std::size_t count) {
+    for (std::size_t i = 0; i < count && first + i < 8; ++i) g_blit_seen[first + i] = words[i];
+}
+bool blit_fast_on() {
+    static const bool on = [] {
+        const std::string v = os::env("PS2_BLIT_FAST");
+#ifdef __ANDROID__
+        return v != "0";
+#else
+        return v == "1";
+#endif
+    }();
+    return on;
+}
 WGPUBindGroupLayout g_blit_layout = nullptr;
 WGPUBindGroup g_blit_group = nullptr;
 WGPUBuffer g_blit_params = nullptr;
@@ -3061,7 +3085,7 @@ namespace post {
 // the poll; then present()'s present and releases).
 void run(Job &j) {
     const auto from = std::chrono::steady_clock::now();
-    if (j.blit) wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, j.blit_words, sizeof j.blit_words);
+    if (j.blit) wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, j.blit_words, sizeof j.blit_words), note_blit(j.blit_words, 0, 8);
     j.blit = false;
     if (j.writes) {
         wgpuQueueWriteBuffer(g_queue, j.data, 0, j.arena.data(), j.arena.size() * 4);
@@ -3225,13 +3249,55 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
     rd.colorAttachmentCount = 1;
     rd.colorAttachments = &color;
     rd.timestampWrites = timestamps;
+    // the fast Sharp look: the picture into its texture first (a pass of its own at the picture's size)
+    const std::uint32_t pw = g_blit_seen[0], ph = g_blit_seen[1], look = g_blit_seen[7];
+    const bool fast = !pipeline && g_blit_fast && g_blit_prep && blit_fast_on() && (look & 4u) && !(look & 1u) && pw && ph && pw <= 2048 && ph <= 2048 &&
+                      pw <= g_blit_seen[5] + g_blit_seen[5] / 16 && ph <= g_blit_seen[6] + g_blit_seen[6] / 16;  // a picture bigger than the window keeps the averaging
+    if (fast) {
+        if (!g_scene_tex || g_scene_w != pw || g_scene_h != ph) {
+            if (g_blit_tex_group) wgpuBindGroupRelease(g_blit_tex_group);
+            if (g_scene_view) wgpuTextureViewRelease(g_scene_view);
+            if (g_scene_tex) wgpuTextureRelease(g_scene_tex);
+            WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+            td.size = {pw, ph, 1};
+            td.format = WGPUTextureFormat_RGBA8Unorm;
+            td.usage = static_cast<WGPUTextureUsage>(WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+            g_scene_tex = wgpuDeviceCreateTexture(g_device, &td);
+            g_scene_view = wgpuTextureCreateView(g_scene_tex, nullptr);
+            WGPUBindGroupEntry te[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+            te[0].binding = 0;
+            te[0].textureView = g_scene_view;
+            te[1].binding = 1;
+            te[1].sampler = g_blit_sampler;
+            WGPUBindGroupDescriptor tbd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            tbd.layout = g_blit_tex_layout;
+            tbd.entryCount = 2;
+            tbd.entries = te;
+            g_blit_tex_group = wgpuDeviceCreateBindGroup(g_device, &tbd);
+            g_scene_w = pw, g_scene_h = ph;
+        }
+        WGPURenderPassColorAttachment pc = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        pc.view = g_scene_view;
+        pc.loadOp = WGPULoadOp_Clear;
+        pc.storeOp = WGPUStoreOp_Store;
+        WGPURenderPassDescriptor prd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        prd.colorAttachmentCount = 1;
+        prd.colorAttachments = &pc;
+        WGPURenderPassEncoder pp = wgpuCommandEncoderBeginRenderPass(enc, &prd);
+        wgpuRenderPassEncoderSetPipeline(pp, g_blit_prep);
+        wgpuRenderPassEncoderSetBindGroup(pp, 0, g_blit_group, 0, nullptr);
+        wgpuRenderPassEncoderDraw(pp, 3, 1, 0, 0);
+        wgpuRenderPassEncoderEnd(pp);
+        wgpuRenderPassEncoderRelease(pp);
+    }
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
     const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
     const float vw = std::min(w, h * aspect), vh = vw / aspect;
     wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
-    wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
+    wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : fast ? g_blit_fast : g_blit);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
+    if (fast) wgpuRenderPassEncoderSetBindGroup(rp, 1, g_blit_tex_group, 0, nullptr);
     wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
     if (!pipeline && g_touch.count && g_touch.group && g_surface_width && g_surface_height) {  // the touch controls, over the whole window
         wgpuRenderPassEncoderSetViewport(rp, 0.0f, 0.0f, w, h, 0.0f, 1.0f);
@@ -3536,6 +3602,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         if (!post::g_blit_pending) return;
         post::drain();
         wt::write(g_queue, g_blit_params, 0, post::g_blit, sizeof post::g_blit);
+        note_blit(post::g_blit, 0, 8);
         post::g_blit_pending = false;
     };
     if (g_commands.empty() && !present_view
@@ -5855,6 +5922,46 @@ bool attach_surface(const SurfaceTarget &target) {
     rd.vertex.entryPoint = view("vs");
     rd.fragment = &fragment;
     g_blit = wgpuDeviceCreateRenderPipeline(g_device, &rd);
+    if (blit_fast_on() && !g_blit_fast) {  // the fast Sharp look: fs_prep into an RGBA8 texture, then fs_fast from it (group 1: texture, sampler)
+        WGPUBindGroupLayoutEntry tl[2] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        tl[0].binding = 0;
+        tl[0].visibility = WGPUShaderStage_Fragment;
+        tl[0].texture.sampleType = WGPUTextureSampleType_Float;
+        tl[0].texture.viewDimension = WGPUTextureViewDimension_2D;
+        tl[1].binding = 1;
+        tl[1].visibility = WGPUShaderStage_Fragment;
+        tl[1].sampler.type = WGPUSamplerBindingType_Filtering;
+        WGPUBindGroupLayoutDescriptor tld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        tld.entryCount = 2;
+        tld.entries = tl;
+        g_blit_tex_layout = wgpuDeviceCreateBindGroupLayout(g_device, &tld);
+        WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+        sd.magFilter = WGPUFilterMode_Linear;
+        sd.minFilter = WGPUFilterMode_Linear;
+        sd.addressModeU = sd.addressModeV = WGPUAddressMode_ClampToEdge;
+        g_blit_sampler = wgpuDeviceCreateSampler(g_device, &sd);
+        WGPUBindGroupLayout both[2] = {layout, g_blit_tex_layout};
+        WGPUPipelineLayoutDescriptor fld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        fld.bindGroupLayoutCount = 2;
+        fld.bindGroupLayouts = both;
+        WGPUPipelineLayout fast_layout = wgpuDeviceCreatePipelineLayout(g_device, &fld);
+        WGPUFragmentState ff = fragment;
+        ff.entryPoint = view("fs_fast");
+        WGPURenderPipelineDescriptor frd = rd;
+        frd.layout = fast_layout;
+        frd.fragment = &ff;
+        g_blit_fast = wgpuDeviceCreateRenderPipeline(g_device, &frd);
+        wgpuPipelineLayoutRelease(fast_layout);
+        WGPUColorTargetState pcolor = WGPU_COLOR_TARGET_STATE_INIT;
+        pcolor.format = WGPUTextureFormat_RGBA8Unorm;
+        WGPUFragmentState pf = fragment;
+        pf.entryPoint = view("fs_prep");
+        pf.targets = &pcolor;
+        WGPURenderPipelineDescriptor prd = rd;
+        prd.fragment = &pf;
+        g_blit_prep = wgpuDeviceCreateRenderPipeline(g_device, &prd);
+        std::fprintf(stderr, "[gpu] the Sharp look enlarges from a texture (PS2_BLIT_FAST=0 turns it off)\n");
+    }
     wgpuShaderModuleRelease(module);
     if (const std::string path = os::env("PS2_BLIT_CHECK"); !path.empty() && !g_blit_ref) {
         std::string ref_text;
@@ -6106,6 +6213,7 @@ void set_scale(std::uint32_t new_scale) {
         const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
         const std::uint32_t blit[8] = {g_last_src.width * g_scale, g_last_src.height * g_scale, current, previous, 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
         wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
+        note_blit(blit, 0, 8);
         ++g_field;
         g_have_previous = true;
         submit();
@@ -6561,6 +6669,7 @@ bool present_again() {
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
     const std::uint32_t tail[3] = {static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
     wgpuQueueWriteBuffer(g_queue, g_blit_params, 20, tail, sizeof tail);
+    note_blit(tail, 5, 3);
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(g_surface, &st);
     if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {

@@ -60,9 +60,11 @@ they do not press the on-screen buttons.
 The app asks for the screen's fastest refresh (GameActivity.java): a PAL game's 50 pictures a second on a 60 Hz screen show
 every fifth picture twice as long, ten jerks a second; at 120 Hz they stay 17 or 25 ms. `PS2_REFRESH=60` asks for 60 Hz instead.
 
-The picture look starts as "crisp" on Android: the sharp looks cost the phone's graphics chip too much (on a Mali-G68 the
-THPS4 menu ran at ~30 fps with "sharp + smooth edges", 50 with the crisp or soft looks), and the smoothed edges cost it 4.5 ms
-a picture in a THPS4 level. A keys.ini written by an older build keeps the look it names (`look = crisp_edges`).
+The picture look starts as "sharp" on Android: a cubic (Catmull-Rom) enlargement that keeps text and edges crisp without the
+blocky pixels of "crisp". On a phone it enlarges from a texture the picture is copied into first, with the graphics chip's own
+bilinear lookups (`PS2_BLIT_FAST=0` turns that off): 2.5 to 3 ms a picture on a Mali-G68 at 2340x1080, against 1.5 for crisp and
+22 to 27 ms for the same look read pixel by pixel. The looks with smoothed edges still cost it 4.5 ms or more a picture. A
+keys.ini written by an older build keeps the look it names (`look = crisp`); F2 or the quick menu changes it.
 
 A phone's graphics chip is usually what limits a game here, so on Android the frame skip is on (`PS2_FRAMESKIP=0` turns it
 off, `PS2_FRAMESKIP=1` turns it on elsewhere; runtime/src/gs/gs.cpp): while the game is more than half a frame behind the
