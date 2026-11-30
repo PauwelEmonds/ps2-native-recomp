@@ -12,9 +12,10 @@ def generated = file("../../generated/${game}")
 if (!generated.isDirectory()) {
     throw new GradleException("no translated game in ${generated}: run  bash scripts/port.sh ${game} <disc image> --native-only  first")
 }
-// the PS2_ switches the game always needs (games/<name>/env.txt, which ps2run reads on the PC): GameActivity sets them
-def envFile = file("../../games/${game}/env.txt")
-def gameEnv = envFile.isFile() ? envFile.readLines().collect { it.trim() }.findAll { it.startsWith('PS2_') && it.contains('=') }.join('\n') : ''
+// the PS2_ switches the game always needs (games/<name>/env.txt, which ps2run reads on the PC), then the ones for the phone only
+// (games/<name>/env-android.txt, e.g. a drawing path that pays off on a phone's graphics chip): GameActivity sets them
+def envFiles = [file("../../games/${game}/env.txt"), file("../../games/${game}/env-android.txt")]
+def gameEnv = envFiles.findAll { it.isFile() }.collectMany { f -> f.readLines().collect { it.trim() }.findAll { it.startsWith('PS2_') && it.contains('=') } }.join('\n')
 
 // The app's icon: games/<name>/icon.png (e.g. the cover; games/ is never committed), else Android's plain one. The picture is
 // made square (its edge rows or columns stretched over the rest, not the picture itself) and becomes an adaptive icon: a

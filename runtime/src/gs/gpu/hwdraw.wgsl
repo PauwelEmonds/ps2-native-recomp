@@ -271,6 +271,14 @@ struct Shaded {
 }
 
 fn shade(in: VOut) -> Shaded {
+    if (PROBE == 5u) {  // measuring aid (wrong picture): the vertex colour and nothing else, the cost of rasterising, the passes and the blending alone
+        var flat: Shaded;
+        flat.rgb = in.col.xyz / 255.0;
+        flat.alpha = in.col.w / 255.0;
+        flat.factor = 1.0;
+        flat.awrite = 1.0;
+        return flat;
+    }
     if (DEPTH_ONLY && PROBE == 3u) {  // measuring aid (wrong picture): the depth draw does nothing, so what is left is the cost of the triangles themselves
         var none: Shaded;
         return none;
@@ -313,16 +321,18 @@ fn shade(in: VOut) -> Shaded {
         }
         let from_target = DIRECT && (setups[b + 41u] & 1u) != 0u;
         let edge_mem = (setups[b + 41u] & 2u) != 0u;
+        // the live path (DIRECT) reads a texture that gpu.cpp's decode cache keeps from its decoded copy instead of from memory (word 24 is its place)
+        let kept = !from_target && dec != 0xFFFFFFFFu;
         var t: vec4<f32>;
         if ((flags & F_BILINEAR) == 0u || PROBE == 1u) {
             let x = u32(wrap_coord(i32(floor(u)), sw, mu, minu, maxu));
             let y = u32(wrap_coord(i32(floor(vv)), sh, mv, minv, maxv));
             if (from_target) {
                 t = target_texel(tex, x, y, edge_mem);
-            } else if (DIRECT) {
-                t = texel_axes(tex, axis_x(tex, x), axis_y(tex, y));
-            } else {
+            } else if (kept || !DIRECT) {
                 t = unpack(decoded[dec + (y << tw) + x]);
+            } else {
+                t = texel_axes(tex, axis_x(tex, x), axis_y(tex, y));
             }
         } else {
             let uu = u - 0.5;
@@ -344,7 +354,12 @@ fn shade(in: VOut) -> Shaded {
                 t10 = target_texel(tex, xb, ya, edge_mem);
                 t01 = target_texel(tex, xa, yb, edge_mem);
                 t11 = target_texel(tex, xb, yb, edge_mem);
-            } else if (DIRECT) {
+            } else if (kept || !DIRECT) {
+                t00 = unpack(decoded[dec + (ya << tw) + xa]);
+                t10 = unpack(decoded[dec + (ya << tw) + xb]);
+                t01 = unpack(decoded[dec + (yb << tw) + xa]);
+                t11 = unpack(decoded[dec + (yb << tw) + xb]);
+            } else {
                 let axa = axis_x(tex, xa);
                 let axb = axis_x(tex, xb);
                 let aya = axis_y(tex, ya);
@@ -354,11 +369,6 @@ fn shade(in: VOut) -> Shaded {
                 t10 = unpack(c.y);
                 t01 = unpack(c.z);
                 t11 = unpack(c.w);
-            } else {
-                t00 = unpack(decoded[dec + (ya << tw) + xa]);
-                t10 = unpack(decoded[dec + (ya << tw) + xb]);
-                t01 = unpack(decoded[dec + (yb << tw) + xa]);
-                t11 = unpack(decoded[dec + (yb << tw) + xb]);
             }
             let top = mix(t00, t10, fx);
             let bottom = mix(t01, t11, fx);

@@ -46,6 +46,7 @@ struct Context {
     const char *gs_shader;  // gs.wgsl text, the trial's compute helpers are appended to it
     void (*read_vram)(std::vector<std::uint32_t> &out) = nullptr;  // copies graphics memory to the processor (for the judge)
     const std::vector<std::uint32_t> *painter_vram = nullptr;  // graphics memory after the painter's replay of the same frame
+    WGPUBuffer decoded = nullptr;  // the painter's decoded textures (gs.wgsl binding 7): the live path reads the kept ones there (setup word 24)
     void (*read_before)(std::vector<std::uint32_t> &out) = nullptr;  // graphics memory as it was before the frame (the copy the replays start from)
 };
 
@@ -81,6 +82,26 @@ struct LiveDisplay {
     std::uint32_t fbp, fbw, psm, dbx, dby, width, height, scratch_at;
     bool halved, overlay;
 };
+// PS2_GPU_PROFILE with the card path: gpu.cpp's profile submit lends its query set, and every pass the card begins gets a pair of timestamps and a label
+// ("card draw", "card load" ...), so the card's work is timed with the compute commands (one pass per step).
+struct ProfSink {
+    WGPUQuerySet queries = nullptr;
+    std::uint32_t first = 0, next = 0, max = 0;  // pairs of queries: the card's start at `first`
+    std::vector<const char *> labels;
+    WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+};
+inline ProfSink *g_prof = nullptr;
+inline const WGPUPassTimestampWrites *prof_writes(const char *label) {
+    if (!g_prof || g_prof->next >= g_prof->max) return nullptr;
+    g_prof->writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
+    g_prof->writes.querySet = g_prof->queries;
+    g_prof->writes.beginningOfPassWriteIndex = (g_prof->first + g_prof->next) * 2;
+    g_prof->writes.endOfPassWriteIndex = (g_prof->first + g_prof->next) * 2 + 1;
+    g_prof->labels.push_back(label);
+    ++g_prof->next;
+    return &g_prof->writes;
+}
+
 bool live_init(Context &ctx);                  // after the device exists; false: the painter draws everything
 bool live_on();
 void live_position(std::uint32_t commands);   // compute commands queued so far in this submit: gpu.cpp says it before every call below

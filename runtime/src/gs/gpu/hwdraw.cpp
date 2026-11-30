@@ -521,6 +521,15 @@ struct Look {
 // and the ones that do not change anything (A = B). Everything else, and C = Ad (the card's alpha factor would be a/255, the chip's a/128), is left out.
 bool blend_of(const std::uint32_t *s, Look &l) {
     const std::uint32_t modes = s[7], a = (modes >> 12) & 3u, b = (modes >> 14) & 3u, c = (modes >> 16) & 3u, d = (modes >> 18) & 3u;
+    if (a == b && a != 3 && d != 3) {  // (A - A) * C + D = D whatever C is (THPS4's world: A = B = 0, C = Ad, D = Cs)
+        l.alpha_out = c == 0;
+        l.fix = c == 2;
+        l.blend = true;
+        if (d == 0) l.blend = false;  // Cs: plain write
+        else if (d == 1) l.src = kZero, l.dst = kOne;  // Cd: nothing changes
+        else l.src = kZero, l.dst = kZero;
+        return true;
+    }
     if (c == 1) {
         l.why = "blend factor is destination alpha";
         return false;
@@ -987,6 +996,18 @@ CheckPool *g_pool = nullptr;  // never destroyed: the process ends with _Exit
 // shape of the run that cannot be proven independent with the shapes seen so far, and goes to a helper when it is full or the run ends (the helper never waits for the window thread).
 std::uint32_t g_check_chunk = 1024;
 bool g_merge_passes = true;  // PS2_GPU_HW_MERGE=0: one render pass per card batch
+// PS2_GPU_HW_ONEPASS=1, a measuring aid (the picture is wrong): the card's draws of a submit all go at its end, grouped by picture into as
+// few render passes as the shapes' sources allow, and its loads, write-backs and copies are left out. What a design with the 3D scene in one
+// render pass a picture (no compute work in between) would cost a tile-based GPU (NATIVE_RENDERER.md, phase 4).
+bool g_onepass = false;
+// PS2_GPU_HW_DEFER=1: the card's draws of a submit move forward past the compute work that does not touch them, up to the next op of the card's own
+// (load, write-back, copy, display) or a barrier (an upload or a painter batch that overwrites what a waiting draw reads from memory), so the draws
+// on one picture between two such points go in one render pass. Exact: the order of everything that shares memory stays as it was.
+bool g_defer = false;
+// PS2_GPU_HW_EDGE_CLAMP=1 (not exact): a picture the card samples directly gives its edge texel for the texels just past its edge, where the chip reads
+// the memory beyond (THPS4's display copy: the bilinear tap below the last row reads the display buffer the strips before wrote). Saves a write-back
+// per such batch; only the last row of such a copy can differ.
+bool g_edge_clamp = false;
 
 // The check of the open run starts (at its first shape that cannot be proven independent) with the shapes seen so far; the others are added with add_check as they come.
 void start_chunk(Run &run, std::vector<Stamp> &buffered, std::uint32_t room, std::uint32_t first) {
@@ -2886,6 +2907,10 @@ struct Live {
     std::vector<LOp> ops;
     std::size_t cursor = 0;
     std::uint32_t at = 0;                                // compute commands queued so far in this submit (set by gpu.cpp before every call)
+    // PS2_GPU_HW_DEFER: the pages that the card's draws since the last barrier read straight from memory (textures without a kept decoded copy), and the
+    // points of the submit (compute commands before them) where something overwrote such a page: the draws may not be moved past those.
+    std::bitset<512> direct;
+    std::vector<std::uint32_t> barriers;
     std::uint64_t serial = 1, use = 0, render_gen = 1;
     std::uint32_t seq = 0;
     WGPUBuffer vbuf = nullptr, sbuf = nullptr, pbuf = nullptr, dummy_buf = nullptr;
@@ -2941,14 +2966,45 @@ void sync_op(LOp::Kind kind, Tgt &t, const Rect &d) {
     if (kind == LOp::LoadZ) o.rect[0] = static_cast<std::uint32_t>(d.x0), o.rect[1] = static_cast<std::uint32_t>(d.y0), o.rect[2] = static_cast<std::uint32_t>(d.x1 - d.x0 + 1), o.rect[3] = static_cast<std::uint32_t>(d.y1 - d.y0 + 1);
 }
 
+// PS2_GPU_HW_DEFER: something at this point of the submit overwrites pages `p`. If a waiting card draw reads one of them from memory, the draws
+// may not move past this point (a barrier), and the record of what waiting draws read starts again.
+void defer_hazard(const std::bitset<512> &p) {
+    if (!g_defer || !(LV.direct & p).any()) return;
+    if (LV.barriers.empty() || LV.barriers.back() != LV.at) LV.barriers.push_back(LV.at);
+    LV.direct.reset();
+}
+
+// PS2_GPU_HW_DEFER, at the submit: each draw moves forward to the next op of the card's own or the next barrier, whichever comes first (`after` is
+// the number of compute commands before an op; ~0u - 1 means after all of them). The draws keep their order among the card's ops.
+void defer_draws() {
+    if (!g_defer) return;
+    std::uint32_t sync = ~0u - 1;
+    for (std::size_t i = LV.ops.size(); i-- > LV.cursor;) {
+        LOp &o = LV.ops[i];
+        if (o.kind != LOp::Draw) {
+            sync = o.after;
+            continue;
+        }
+        std::uint32_t lim = sync;
+        const auto it = std::lower_bound(LV.barriers.begin(), LV.barriers.end(), o.after);
+        if (it != LV.barriers.end()) lim = std::min(lim, *it);
+        if (lim > o.after) o.after = lim;
+    }
+}
+
 // ---- write-backs: the card's picture goes to memory
+const char *cause_name(const std::uint64_t &why) {  // for PS2_GPU_HW_LOG: which counter of LV.st a write-back is counted in
+    const auto &s = LV.st;
+    return &why == &s.by_reader ? "reader" : &why == &s.by_writer ? "writer" : &why == &s.by_overlap ? "overlap" : &why == &s.by_read ? "texture" : &why == &s.by_load ? "load" : &why == &s.by_painter ? "painter" : &why == &s.by_grow ? "growth" : "other";
+}
+
 void store_color(Tgt &t, std::uint64_t &why) {
     const Rect d = t.g ? clipped(*t.g, t.drawn) : Rect();
     if (!d.empty()) {
         sync_op(LOp::Store, t, d);
         ++LV.st.stores, ++why;
         LV.st.store_px += static_cast<std::uint64_t>(d.x1 - d.x0 + 1) * (d.y1 - d.y0 + 1);
-        if (g_log) std::fprintf(stderr, "[hw-live] store colour fbp %u fbw %u psm %02X %d,%d-%d,%d\n", t.fbp, t.fbw, t.fpsm, d.x0, d.y0, d.x1, d.y1);
+        if (g_log) std::fprintf(stderr, "[hw-live] store colour fbp %u fbw %u psm %02X %d,%d-%d,%d (%s)\n", t.fbp, t.fbw, t.fpsm, d.x0, d.y0, d.x1, d.y1, cause_name(why));
     }
     t.drawn = Rect();
     t.dpages.reset();
@@ -2959,7 +3015,7 @@ void store_depth(Tgt &t, std::uint64_t &why) {
     if (!d.empty()) {
         sync_op(LOp::StoreZ, t, d);
         ++LV.st.store_zs, ++why;
-        if (g_log) std::fprintf(stderr, "[hw-live] store depth zbp %u psm %02X %d,%d-%d,%d\n", t.zbp, t.zpsm, d.x0, d.y0, d.x1, d.y1);
+        if (g_log) std::fprintf(stderr, "[hw-live] store depth zbp %u psm %02X %d,%d-%d,%d (%s)\n", t.zbp, t.zpsm, d.x0, d.y0, d.x1, d.y1, cause_name(why));
     }
     t.zdrawn = Rect();
     t.zdpages.reset();
@@ -3604,6 +3660,16 @@ bool batch(const LiveBatch &b) {
     Rect need;
     Pg out_pages;
     Tgt *const S = g_feedback && !g_eager ? pick_source(b, T, fed, copy_box, need, out_pages) : nullptr;
+    if (S && g_edge_clamp) out_pages.reset();  // the texels past the picture's edge are its edge texels (the shader clamps, setup word 41 bit 1 off)
+    // Only pages that the batch can really read (gpu.cpp gives the texels the shapes reach, b.reads): a texture declared far bigger than what is read
+    // (THPS4 copies its frame to the display buffer in 32-pixel strips through a 1024x1024 texture over all of memory) must not write back every picture each strip.
+    Pg reach;
+    if (b.read_count) {
+        for (std::uint32_t i = 0; i < b.read_count; ++i) reach |= pages_bytes(b.reads[2 * i], b.reads[2 * i + 1]);
+        out_pages &= reach;
+    } else {
+        reach.set();
+    }
     if (!g_feedback || g_eager) {
         for (std::uint32_t i = 0; i < b.read_count; ++i) write_back(pages_bytes(b.reads[2 * i], b.reads[2 * i + 1]), LV.st.by_read);
     } else {
@@ -3617,6 +3683,8 @@ bool batch(const LiveBatch &b) {
             const bool top = s[14] == 0x1B || s[14] == 0x24 || s[14] == 0x2C;
             pages_of(s[12], s[13], s[14], 0, 0, static_cast<int>(1u << (s[15] & 0xFFu)) - 1, static_cast<int>(1u << (s[15] >> 8)) - 1, top ? upper : plain);
         }
+        plain &= reach;
+        upper &= reach;
         write_back_if(plain | upper, LV.st.by_read, [&](const Tgt &U, int kind) {
             if (kind == 0 && &U == S) return true;  // sampled directly
             const Pg &dp = kind == 0 ? U.dpages : U.zdpages;
@@ -3666,9 +3734,19 @@ bool batch(const LiveBatch &b) {
     for (std::uint32_t i = 0; i < nset; ++i) {
         std::uint32_t *w = LV.setups.data() + static_cast<std::size_t>(base + i) * kHwSetup;
         std::memcpy(w, b.setups + static_cast<std::size_t>(i) * kSetupWords, kSetupWords * 4);
-        w[24] = 0xFFFFFFFFu;
+        if (fed[i] || !g_gpu.ctx->decoded) w[24] = 0xFFFFFFFFu;  // else gpu.cpp's decode cache may have given the texture a kept copy (the shader reads it there)
         w[40] = looks[i].alpha_out ? 1u : 0u;
-        w[41] = fed[i] ? 3u : 0u;  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory
+        w[41] = fed[i] ? (g_edge_clamp ? 1u : 3u) : 0u;  // the shader reads this setup's texels from the picture bound as src_tex, and those past its edge from memory
+        if (g_defer && (w[0] & 2u) && w[24] == 0xFFFFFFFFu) {  // read from memory (or past a picture's edge) when drawn: what a later writer must not overwrite first
+            Pg tp;
+            pages_of(w[12], w[13], w[14], 0, 0, static_cast<int>(1u << (w[15] & 0xFFu)) - 1, static_cast<int>(1u << (w[15] >> 8)) - 1, tp);
+            if (b.read_count) {
+                Pg reach;
+                for (std::uint32_t k = 0; k < b.read_count; ++k) reach |= pages_bytes(b.reads[2 * k], b.reads[2 * k + 1]);
+                tp &= reach;
+            }
+            LV.direct |= tp;
+        }
     }
     const std::uint32_t run_first = static_cast<std::uint32_t>(LV.runs.size());
     Run cur;
@@ -3931,6 +4009,12 @@ void live_writer(std::uint64_t lo, std::uint64_t hi) {
     if (!LV.on || hi <= lo) return;
     Tm tm(3);
     const Pg p = pages_bytes(lo, hi);
+    defer_hazard(p);
+    if (g_log) {
+        bool hits = false;
+        for (auto &t : LV.targets) hits = hits || (!t->drawn.empty() && (t->dpages & p).any()) || (!t->zdrawn.empty() && (t->zdpages & p).any());
+        if (hits) std::fprintf(stderr, "[hw-live] writer bytes 0x%llX-0x%llX over a picture of the card\n", static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi));
+    }
     write_back(p, LV.st.by_writer);
     for (auto &t : LV.targets) {
         if ((t->pages & p).any()) t->stale = t->valid;
@@ -3953,6 +4037,7 @@ void live_painter(const LiveBatch &b) {
     Pg Pc, Pz;
     pages_of(b.fbp, b.fbw, b.fpsm, B.x0, B.y0, B.x1, B.y1, Pc);
     pages_of(b.zbp, b.fbw, b.zpsm, B.x0, B.y0, B.x1, B.y1, Pz);
+    defer_hazard(b.zwrite ? (Pc | Pz) : Pc);  // the painter's batch overwrites memory a waiting card draw may read
     write_back(Pc, LV.st.by_painter);
     if (b.zte) write_back(Pz, LV.st.by_painter);
     for (auto &up : LV.targets) {
@@ -4111,7 +4196,7 @@ void pal_state(const std::uint32_t *words, std::size_t count) {
 }
 
 bool live_pending() { return live::LV.on && live::LV.cursor < live::LV.ops.size(); }
-bool live_before(std::uint32_t command) { return live::LV.cursor < live::LV.ops.size() && live::LV.ops[live::LV.cursor].after <= command; }
+bool live_before(std::uint32_t command) { return !g_onepass && live::LV.cursor < live::LV.ops.size() && live::LV.ops[live::LV.cursor].after <= command; }
 
 // ---------------------------------------------------------------- uploads through a ring of persistent staging buffers
 // A busy fight sends 3 to 19 MB of vertices, setups and parameters to the card every frame. wgpuQueueWriteBuffer makes a new staging allocation for every
@@ -4201,6 +4286,7 @@ bool stage_write(std::uint64_t vb, std::uint64_t sb, std::uint64_t pb) {
 void live_prepare() {
     using namespace live;
     Tm tm(5);
+    defer_draws();
     Context &c = *g_gpu.ctx;
     const auto grow = [&](WGPUBuffer &buf, std::uint64_t &cap, std::uint64_t need, WGPUBufferUsage usage) {
         if (need <= cap && buf) return false;
@@ -4258,7 +4344,7 @@ WGPUBindGroup render_group_of(Gen &g, WGPUBuffer view_buf) {
     WGPUBindGroupEntry re[7] = {};
     for (int i = 0; i < 7; ++i) re[i] = WGPU_BIND_GROUP_ENTRY_INIT, re[i].binding = static_cast<std::uint32_t>(i), re[i].size = WGPU_WHOLE_SIZE;
     re[0].buffer = LV.sbuf;
-    re[1].buffer = LV.dummy_buf;
+    re[1].buffer = c.decoded ? c.decoded : LV.dummy_buf;  // the painter's decode cache: textures decoded once and kept (gpu.cpp, plan_decodes for the card)
     re[2].buffer = view_buf ? view_buf : g.view_buf;
     re[3].buffer = c.vram;
     re[4].buffer = c.tables;
@@ -4292,7 +4378,7 @@ WGPUBindGroup src_group_of(Gen &g, Gen &src) {
     WGPUBindGroupEntry re[7] = {};
     for (int i = 0; i < 7; ++i) re[i] = WGPU_BIND_GROUP_ENTRY_INIT, re[i].binding = static_cast<std::uint32_t>(i), re[i].size = WGPU_WHOLE_SIZE;
     re[0].buffer = LV.sbuf;
-    re[1].buffer = LV.dummy_buf;
+    re[1].buffer = c.decoded ? c.decoded : LV.dummy_buf;  // the painter's decode cache: textures decoded once and kept (gpu.cpp, plan_decodes for the card)
     re[2].buffer = g.view_buf;
     re[3].buffer = c.vram;
     re[4].buffer = c.tables;
@@ -4324,9 +4410,6 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
     Tm tm(6);
     Context &c = *g_gpu.ctx;
     WGPUComputePassEncoder cp = pass;
-    const auto open = [&] {
-        if (!cp) cp = memlog::begin_compute(enc, nullptr);
-    };
     const auto close = [&] {
         if (cp) {
             wgpuComputePassEncoderEnd(cp);
@@ -4334,6 +4417,32 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             cp = nullptr;
         }
     };
+    // PS2_GPU_PROFILE (g_prof): every compute op of the card in a timed pass of its own
+    const auto open_timed = [&](const char *label) {
+        if (g_prof) {
+            close();
+            WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+            cd.timestampWrites = prof_writes(label);
+            cp = memlog::begin_compute(enc, &cd);
+        } else if (!cp) {
+            cp = memlog::begin_compute(enc, nullptr);
+        }
+    };
+    if (g_onepass) {
+        if (upto != ~0u) return cp;  // everything at the end of the submit
+        if (LV.cursor == 0) {  // the draws grouped by picture (in the order the pictures were first drawn), then the display; nothing else
+            std::vector<Gen *> order;
+            for (const LOp &o : LV.ops)
+                if (o.kind == LOp::Draw && std::find(order.begin(), order.end(), o.g) == order.end()) order.push_back(o.g);
+            std::vector<LOp> keep;
+            for (Gen *g : order)
+                for (const LOp &o : LV.ops)
+                    if (o.kind == LOp::Draw && o.g == g) keep.push_back(o), keep.back().after = 0;
+            for (const LOp &o : LV.ops)
+                if (o.kind == LOp::Display) keep.push_back(o), keep.back().after = 0;
+            LV.ops.swap(keep);
+        }
+    }
     if (!g_share_pass) close();
     if (g_stage_copy) {  // the frame's data from the staging buffer, before the first of the card's passes that reads it (a copy cannot be inside a pass)
         close();
@@ -4350,7 +4459,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
         case LOp::Store:
         case LOp::StoreZ:
         case LOp::Display: {
-            open();
+            open_timed(op.kind == LOp::Load ? "card_load" : op.kind == LOp::Store ? "card_store" : op.kind == LOp::StoreZ ? "card_storez" : "card_display");
             const std::uint32_t offset = op.param * 256u;
             wgpuComputePassEncoderSetPipeline(cp, op.kind == LOp::Load ? g_gpu.load : op.kind == LOp::Store ? g_gpu.store : op.kind == LOp::StoreZ ? g_gpu.store_z : g_gpu.display);
             wgpuComputePassEncoderSetBindGroup(cp, 0, LV.group, 1, &offset);
@@ -4373,6 +4482,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             depth.depthStoreOp = WGPUStoreOp_Store;
             WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
             rd.depthStencilAttachment = &depth;
+            rd.timestampWrites = prof_writes("card_loadz");
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             wgpuRenderPassEncoderSetPipeline(rp, LV.load_z);
             wgpuRenderPassEncoderSetBindGroup(rp, 0, grp, 0, nullptr);
@@ -4408,6 +4518,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             rd.colorAttachmentCount = 1;
             rd.colorAttachments = &color;
             rd.depthStencilAttachment = &depth;
+            rd.timestampWrites = prof_writes("card_draw");
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             wgpuRenderPassEncoderSetVertexBuffer(rp, 0, LV.vbuf, 0, WGPU_WHOLE_SIZE);
             wgpuRenderPassEncoderSetBindGroup(rp, 0, op.src ? src_group_of(g, *op.src) : render_group_of(g, nullptr), 0, nullptr);
@@ -4546,12 +4657,25 @@ void live_submitted() {
         g_stage_now = -1;
         g_stage_copy = false;
     }
+    // PS2_GPU_HW_SEQ=<n>: every n-th submit with card work, its ops in order as letters (L load, S write-back, Z depth write-back, l depth load,
+    // D draw, P display, C copy) with the picture's id and the compute commands before it, and the barriers (a diagnostic of how the draws group)
+    static const unsigned seq_every = static_cast<unsigned>(std::atoi(os::env("PS2_GPU_HW_SEQ").c_str()));
+    if (seq_every && !LV.ops.empty() && LV.serial % seq_every == 0) {
+        static const char kLetter[] = {'L', 'S', 'Z', 'l', 'D', 'P', 'C'};
+        std::string line;
+        for (const LOp &o : LV.ops) line += std::string(1, kLetter[o.kind]) + std::to_string(o.g ? o.g->id : 0) + "@" + std::to_string(o.after) + " ";
+        line += "| barriers";
+        for (std::uint32_t b : LV.barriers) line += " " + std::to_string(b);
+        std::fprintf(stderr, "[hw-seq] %s\n", line.c_str());
+    }
     LV.ops.clear();
     LV.cursor = 0;
     LV.vertices.clear();
     LV.setups.clear();
     LV.params.clear();
     LV.runs.clear();
+    LV.barriers.clear();
+    LV.direct.reset();
     ++LV.serial;
     for (const auto &g : LV.retired) purge_src(g->id);
     LV.retired.clear();
@@ -4682,6 +4806,8 @@ bool live_init(Context &ctx) {
     g_gpu.ctx = &LV.ctx;
     g_dual = want_dual(ctx.device);
     pal::on = g_pal_refine = os::env("PS2_GPU_HW_PAL") != "0";
+    g_probe = static_cast<unsigned>(std::atoi(os::env("PS2_GPU_HW_PROBE").c_str()));  // measuring aids (wrong picture), see PROBE in hwdraw.wgsl
+    if (g_probe) std::fprintf(stderr, "[hw-live] PS2_GPU_HW_PROBE=%u: a measuring aid, the picture is wrong\n", g_probe);
     g_direct = true;
     g_linear = true;
     g_check = true;
@@ -4699,6 +4825,11 @@ bool live_init(Context &ctx) {
         if (n) g_pool = new CheckPool(), g_pool->start(n);
     }
     g_merge_passes = os::env("PS2_GPU_HW_MERGE") != "0";
+    g_onepass = os::env("PS2_GPU_HW_ONEPASS") == "1";
+    g_defer = os::env("PS2_GPU_HW_DEFER") == "1" && !g_onepass;
+    g_edge_clamp = os::env("PS2_GPU_HW_EDGE_CLAMP") == "1";
+    if (g_defer) std::fprintf(stderr, "[hw-live] PS2_GPU_HW_DEFER=1: the card's draws are gathered into as few render passes as the order allows\n");
+    if (g_onepass) std::fprintf(stderr, "[hw-live] PS2_GPU_HW_ONEPASS=1: a measuring aid, the card's draws at the end of each submit, no loads or write-backs (the picture is wrong)\n");
     g_check_chunk = g_pool ? 1024u : 0u;  // chunks only pay when helpers can take them at once (PS2_HW_CHECK_CHUNK=<shapes>, 0: one chunk per run)
     if (const std::string t = os::env("PS2_HW_CHECK_CHUNK"); !t.empty()) g_check_chunk = static_cast<std::uint32_t>(std::atoi(t.c_str()));
     g_switch_min = 256;

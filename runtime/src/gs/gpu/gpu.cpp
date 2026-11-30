@@ -1137,6 +1137,7 @@ bool rendered(const Range &r) {
 constexpr std::uint32_t kCachedOrder = 23;  // 8 Mi words (32 MB), handed out in powers of two (a decoded texture is 2^(tw + th) words)
 constexpr std::uint32_t kCachedWords = 1u << kCachedOrder;
 bool g_dec_on = true, g_dec_small = true, g_dec_stat = false;
+bool g_card_decodes = false;  // the card path (PS2_GPU_HW) reads kept decoded textures: its batches plan their decodes too (flush_batch)
 
 void fmt_words(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t *out);
 
@@ -1407,7 +1408,7 @@ bool kept_room(std::uint32_t order, std::uint32_t &offset) {
         std::uint32_t victim = ~0u;
         for (std::uint32_t i = 0; i < g_kept.size(); ++i) {
             const Kept &e = g_kept[i];
-            if (e.live && e.batch != g_dec_batch && (victim == ~0u || e.used < g_kept[victim].used)) victim = i;
+            if (e.live && e.batch != g_dec_batch && !(g_card_decodes && e.used == g_serial) && (victim == ~0u || e.used < g_kept[victim].used)) victim = i;  // the card path (PS2_GPU_HW_DEFER) may still draw from a copy used in this submit
         }
         if (victim == ~0u) return false;
         kept_drop(victim);
@@ -1946,7 +1947,9 @@ std::vector<Decode> g_decodes;   // the decodes this batch dispatches
 std::vector<Decode> g_assigned;  // every decoded texture a setup of this batch reads, dispatched or kept, for setups that share it
 std::vector<double> g_setup_taps;  // per setup of the batch: pixels in the boxes of its shapes (plan_decodes, filled when first asked)
 
-void plan_decodes(std::uint32_t prims) {
+// card: the batch goes to the card path (PS2_GPU_HW). Its textures are decoded into the kept part only (found again while their memory is unchanged), never
+// for this submit alone: a picture is sampled by the card from its own texture, and what is not kept is read in place by the card's shader.
+void plan_decodes(std::uint32_t prims, bool card) {
     Batch &b = g_batch;
     g_decodes.clear();
     g_assigned.clear();
@@ -1962,7 +1965,7 @@ void plan_decodes(std::uint32_t prims) {
         }
     }
     if (!g_decode) return;
-    const bool big = prims > kDecodePrims, cache = g_dec_on && !hw::enabled();
+    const bool big = card || prims > kDecodePrims, cache = g_dec_on && (card || !hw::enabled());
     if (!big && !(cache && g_dec_small)) return;  // a small batch decodes nothing, but may read what is kept
     ++g_dec_batch;
     static const int kKey[] = {12, 13, 14, 15, 16, 17, 20, 22};
@@ -2025,7 +2028,7 @@ void plan_decodes(std::uint32_t prims) {
                     continue;
                 }
                 if (!big) continue;
-                if (!worth()) {
+                if (!card && !worth()) {  // the card keeps every texture it can: one read in place would hold its draws back (PS2_GPU_HW_DEFER)
                     ++g_dec_count.in_place;
                     continue;
                 }
@@ -2053,7 +2056,7 @@ void plan_decodes(std::uint32_t prims) {
                 ++g_dec_count.refused;
             }
         }
-        if (!big) continue;
+        if (!big || card) continue;
         // a picture (or no room): decoded for this submit only, after the kept part
         if (!worth()) {
             ++g_dec_count.in_place;
@@ -2269,12 +2272,24 @@ void flush_batch() {
     const std::uint32_t prims = static_cast<std::uint32_t>(b.prims.size() / kPrimWords);
     if (g_live) {  // the card takes the batch, or the painter does and the card's pictures are told what it reads and writes
         static_assert(sizeof(Range) == 16, "the card path reads the texture ranges as pairs of 64-bit numbers");
+        if (b.route == 1 && g_card_decodes) {  // the card's textures: kept decoded copies, decoded now when new (in the command stream before the card's draws)
+            plan_decodes(prims, true);
+            if (!g_decodes.empty()) {
+                const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
+                for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
+                g_decodes.clear();
+            }
+        }
         hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
         const hw::LiveBatch lb{b.prims.data(), prims, b.setups.data(), static_cast<std::uint32_t>(b.setups.size() / kSetupWords), b.fbp, b.fbw, b.fpsm, b.zbp, b.zpsm, b.zte, b.zwrite,
                                b.minx, b.miny, b.maxx, b.maxy, reinterpret_cast<const std::uint64_t *>(g_batch_reads.data()), static_cast<std::uint32_t>(g_batch_reads.size()), frame_count()};
         hw::pal_write(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy);  // the palette record sees what this batch overwrites
         if (b.zwrite) hw::pal_write(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy);
         if (b.route == 1 && hw::live_batch(lb)) {
+            if (g_dec_on) {  // the card's draws are writers for the decode cache as the painter's are (below): pages that hold pictures are never kept
+                stamp_pages(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), true);
+                if (b.zwrite) stamp_pages(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), true);
+            }
             reset_batch();
             return;
         }
@@ -2294,7 +2309,7 @@ void flush_batch() {
     // over (and waking the helper) costs more than building it (the God of War ship fight ends about 100 batches a frame after one shape).
     tiles::Job *const job = streamed ? streamed
                             : tiles_to_helper() && prims >= tiles::kMinJob && tiles::backlog() < tiles::kMaxBacklog ? tiles::start(b.prims.data(), prims) : nullptr;
-    plan_decodes(prims);
+    plan_decodes(prims, false);
     const std::uint32_t prim_offset = static_cast<std::uint32_t>(b.prims.begin);  // the records stay where draw() wrote them (g_shapes, kept by commit() below); place_shapes adds the arena's size at submit
     const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
     // The mipmap table only when a setup of the batch has one (the draw program then reads it for every setup; prm 9 is ~0 otherwise)
@@ -2388,7 +2403,7 @@ bool batch_conflict(const Range &r, bool clut) {
 bool g_upload_blocks = false;
 bool upload_in_squares(const std::uint32_t *q) {
     const std::uint32_t bw = q[1], psm = q[2], sax = q[3], say = q[4], rrw = q[5], done = q[6], pixels = q[7];
-    if (!rrw || !pixels || hw::enabled()) return false;
+    if (!rrw || !pixels || (hw::enabled() && !g_live)) return false;  // the replay of PS2_GPU_BENCH records the uploads one pixel a thread; the live card path is told of these as of the others
     const std::uint32_t first = done / rrw, last = (done + pixels - 1) / rrw;
     if (sax + rrw > 2048 || say + last > 2047) return false;
     std::uint32_t pw, ph;
@@ -2532,6 +2547,17 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     const std::uint32_t first = im.done / im.rrw, last = (im.done + pixels - 1) / im.rrw;
     op.range = region(im.dbp, im.dbw, im.dpsm, static_cast<int>(im.dsax), static_cast<int>(im.dsay + first), static_cast<int>(im.dsax + im.rrw - 1),
                       static_cast<int>(im.dsay + last));
+    if (g_live) {
+        // The card path writes back every picture of its own whose pages an upload's range touches. region() counts a whole page from the upload's first block,
+        // which for a palette in the last blocks of memory (THPS4: 16 x 16 at block 0x3FFE) runs past 4 MB and wraps onto page 0, the frame buffer, written back
+        // in full four times a picture. The blocks themselves (bp + the format's block of each pixel, as the chip adds them) give the bytes exactly.
+        std::uint32_t lo = 16384, hi = 0;
+        if (for_each_block(im.dbp, im.dbw, im.dpsm, im.dsax, im.dsay + first, im.dsax + im.rrw - 1, im.dsay + last, [&](std::uint32_t blk) {
+                lo = std::min(lo, blk);
+                hi = std::max(hi, blk);
+            }) && lo <= hi && hi - lo < 8192)  // a run of blocks that wraps past the end of memory keeps region()'s answer
+            op.range = Range{static_cast<std::uint64_t>(lo) * 256, static_cast<std::uint64_t>(hi + 1) * 256};
+    }
     op.x0 = im.dsax;
     op.x1 = im.dsax + im.rrw - 1;
     op.y0 = im.dsay + first;
@@ -2957,21 +2983,33 @@ void profile_submit(WGPUTextureView present_view) {
     static bool said = false;
     if (!said) said = true, std::fprintf(stderr, "[gpu] PS2_GPU_PROFILE: %s\n", g_timestamps ? "timestamp queries" : "the processor's clock (no timestamp queries)");
     if (!g_timestamps) return profile_submit_clocked(present_view);
-    constexpr std::uint32_t kMax = 2048;
+    constexpr std::uint32_t kMax = 2048, kHalf = 1024;
     if (!g_profile_queries) {
         WGPUQuerySetDescriptor qd = WGPU_QUERY_SET_DESCRIPTOR_INIT;
         qd.type = WGPUQueryType_Timestamp;
-        qd.count = kMax * 2;
+        qd.count = kMax * 2;  // pairs: the commands in the first half, the card's passes (hw::ProfSink) in the second (4096 queries is the most a set may have)
         g_profile_queries = wgpuDeviceCreateQuerySet(g_device, &qd);
         g_profile_resolve = make_buffer(kMax * 16, WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc);
         g_profile_read = make_buffer(kMax * 16, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     }
     ensure_capacity();
+    // the card path (PS2_GPU_HW): its work goes between the commands as in submit(), each of its passes timed (lines "<frame> c<k> card_... <ns>")
+    const bool card_work = g_live && hw::live_pending();
+    if (card_work) hw::live_prepare();
+    hw::ProfSink sink;
+    sink.queries = g_profile_queries;
+    sink.first = kHalf;
+    sink.max = kMax - kHalf;
+    if (card_work) hw::g_prof = &sink;
     upload_data();
     wt::write(g_queue, g_params, 0, g_param_records.data(), g_param_records.size() * kParamStride);
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-    const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(g_commands.size(), kMax));
+    const std::uint32_t n = static_cast<std::uint32_t>(std::min<std::size_t>(g_commands.size(), kHalf - 1));  // one pair left for the present
+    const auto card_before = [&](std::uint32_t upto) {
+        if (WGPUComputePassEncoder left = hw::live_encode(enc, upto, nullptr)) wgpuComputePassEncoderEnd(left), wgpuComputePassEncoderRelease(left);
+    };
     for (std::uint32_t i = 0; i < g_commands.size(); ++i) {
+        if (card_work && hw::live_before(i)) card_before(i);
         const Command &c = g_commands[i];
         ++g_dispatches[c.pipeline];  // as submit() counts them: present() skips an unchanged picture by these counts
         WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
@@ -2988,7 +3026,10 @@ void profile_submit(WGPUTextureView present_view) {
         wgpuComputePassEncoderEnd(pass);
         wgpuComputePassEncoderRelease(pass);
     }
-    const std::uint32_t timed = n + (present_view && n < kMax ? 1u : 0u);
+    if (card_work) card_before(~0u);
+    hw::g_prof = nullptr;
+    const std::uint32_t card_timed = sink.next;
+    const std::uint32_t timed = n + (present_view ? 1u : 0u);
     if (timed > n) {
         WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
         writes.querySet = g_profile_queries;
@@ -3002,10 +3043,28 @@ void profile_submit(WGPUTextureView present_view) {
         wgpuCommandEncoderResolveQuerySet(enc, g_profile_queries, 0, timed * 2, g_profile_resolve, 0);
         wgpuCommandEncoderCopyBufferToBuffer(enc, g_profile_resolve, 0, g_profile_read, 0, timed * 16);
     }
+    if (card_timed) {
+        wgpuCommandEncoderResolveQuerySet(enc, g_profile_queries, kHalf * 2, card_timed * 2, g_profile_resolve, kHalf * 16);
+        wgpuCommandEncoderCopyBufferToBuffer(enc, g_profile_resolve, kHalf * 16, g_profile_read, kHalf * 16, card_timed * 16);
+    }
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(g_queue, 1, &cmd);
     wgpuCommandBufferRelease(cmd);
     wgpuCommandEncoderRelease(enc);
+    if (g_live) hw::live_submitted();
+    if (card_timed) {
+        bool done = false;
+        WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+        cb.mode = WGPUCallbackMode_AllowProcessEvents;
+        cb.callback = [](WGPUMapAsyncStatus, WGPUStringView, void *flag, void *) { *static_cast<bool *>(flag) = true; };
+        cb.userdata1 = &done;
+        wgpuBufferMapAsync(g_profile_read, WGPUMapMode_Read, kHalf * 16, card_timed * 16, cb);
+        wait_until(done);
+        const auto *t = static_cast<const std::uint64_t *>(wgpuBufferGetConstMappedRange(g_profile_read, kHalf * 16, card_timed * 16));
+        for (std::uint32_t k = 0; t && k < card_timed; ++k)
+            std::fprintf(g_profile_out, "%llu c%u %s %llu\n", static_cast<unsigned long long>(frame_count()), k, sink.labels[k], static_cast<unsigned long long>(ticks_ns(t[k * 2], t[k * 2 + 1])));
+        wgpuBufferUnmap(g_profile_read);
+    }
     if (timed) {
         bool done = false;
         WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
@@ -3876,13 +3935,15 @@ bool texel_extent(const std::uint32_t *setup, const Vertex *v, int count, std::u
     return true;
 }
 
-bool texel_rect(const std::uint32_t *setup, const Vertex *v, int count, std::uint32_t prim, bool fst, int rect[4]) {
+// tight: the texels a nearest or bilinear lookup can touch, floor(u - 0.5) to floor(u - 0.5) + 1 (for the card path's bookkeeping, PS2_GPU_HW); otherwise one
+// more texel on each side (the painter's tests, as they always were).
+bool texel_rect(const std::uint32_t *setup, const Vertex *v, int count, std::uint32_t prim, bool fst, int rect[4], bool tight = false) {
     const int tw = 1 << (setup[15] & 0xFFu), th = 1 << (setup[15] >> 8);
     float u0, v0, u1, v1;
     if (!texel_extent(setup, v, count, prim, fst, u0, v0, u1, v1)) return false;
-    const auto axis = [](std::uint32_t mode, float lo, float hi, int size, std::uint32_t clamp, int &a, int &b) {
-        a = static_cast<int>(std::floor(lo)) - 1;
-        b = static_cast<int>(std::ceil(hi)) + 1;
+    const auto axis = [tight](std::uint32_t mode, float lo, float hi, int size, std::uint32_t clamp, int &a, int &b) {
+        a = tight ? static_cast<int>(std::floor(lo - 0.5f)) : static_cast<int>(std::floor(lo)) - 1;
+        b = tight ? static_cast<int>(std::floor(hi - 0.5f)) + 1 : static_cast<int>(std::ceil(hi)) + 1;
         switch (mode) {
         case 0:
             if (a < 0 || b >= size) {
@@ -4386,7 +4447,9 @@ bool init(Mode m) {
     ensure_capacity();
     if (hw::enabled() && !g_bench.configured && os::env("PS2_GPU_HW_LIVE") != "0") {  // PS2_GPU_HW=1 without the bench draws the running game's plain shapes on the card
         hw::Context hc{g_device, g_queue, g_vram, g_tables, g_clut, g_scratch, g_cache, g_layout, {}, kUpload, kLoadClut, kRaster, kDecode, kSnapshot, g_scale, nullptr, bytes_of_vram(), kGsShader};
+        if (g_dec_on && os::env("PS2_GPU_HW_DECODED") == "1") hc.decoded = g_decoded;  // PS2_GPU_HW_DECODED=1: the card reads kept decoded textures (no gain on a Mali-G68 in THPS4, 2026-11-27; off by default)
         g_live = hw::live_init(hc);
+        g_card_decodes = g_live && hc.decoded;
     }
     g_mode = m;
     g_current_mode = m;
@@ -4769,10 +4832,16 @@ void draw(const State &st, const Vertex *v, int count) {
     }
     if (cache.mip[0]) ++(cache.mip_top ? g_mip_shapes : g_filter_shapes);
     if (flags & 2u) {
-        if (g_batch_reads.empty() || g_batch_reads.back().lo != tex.lo || g_batch_reads.back().hi != tex.hi) {
+        // The card path (PS2_GPU_HW) writes back every picture of its own that a batch's reads overlap. A texture is often declared far bigger than what is read
+        // (THPS4 copies its frame to the display buffer in 32-pixel strips through a 1024x1024 texture at 0, all of memory): there the live path records the
+        // texels the shape can really reach (texel_rect, the same rectangle the frame feedback test above trusts) instead of the whole texture.
+        Range read = tex;
+        int rect[4];
+        if (g_live && !cache.mip_top && texel_rect(setup, v, count, prim, fst, rect, true)) read = region(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3]);
+        if (g_batch_reads.empty() || g_batch_reads.back().lo != read.lo || g_batch_reads.back().hi != read.hi) {
             bool known = false;
-            for (const Range &t : g_batch_reads) known = known || (t.lo <= tex.lo && tex.hi <= t.hi);
-            if (!known) g_batch_reads.push_back(tex);
+            for (const Range &t : g_batch_reads) known = known || (t.lo <= read.lo && read.hi <= t.hi);
+            if (!known) g_batch_reads.push_back(read);
         }
     }
     // Upscaled, a bilinear texture the GS drew itself (a copy of the picture for an effect) holds SCALE x SCALE samples per texel: the
@@ -4905,6 +4974,14 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
     }
     op.range = csm ? region(cbp, cbw, cpsm, static_cast<int>(cou * 16), static_cast<int>(cov), static_cast<int>(cou * 16 + 255), static_cast<int>(cov))
                    : region(cbp, 1, cpsm, 0, 0, 15, 15);
+    if (g_live && !csm) {  // the exact blocks, as for uploads (a palette in the last blocks of memory must not reach round to page 0 for the card path)
+        std::uint32_t lo = 16384, hi = 0;
+        if (for_each_block(cbp, 1, cpsm, 0, 0, 15, 15, [&](std::uint32_t blk) {
+                lo = std::min(lo, blk);
+                hi = std::max(hi, blk);
+            }) && lo <= hi && hi - lo < 64)
+            op.range = Range{static_cast<std::uint64_t>(lo) * 256, static_cast<std::uint64_t>(hi + 1) * 256};
+    }
     queue_pre(op);
     if (g_dec_on) id_clut(op.rec);
     if (g_live) hw::pal_clut(g_clut_slot, next, cbp, cpsm, csm, static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu, psm == PSMT8 || psm == PSMT8H);  // after queue_pre (a pending batch that overwrites the palette was flushed by it)

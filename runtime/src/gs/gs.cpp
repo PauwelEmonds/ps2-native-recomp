@@ -1832,7 +1832,17 @@ bool skip_next_picture() {
     const std::uint32_t shown = g_presented.load() + 1;  // this one counts as shown once render_pending pops it
     // (waiting for two pictures instead drew more of them, 15 to 17 a second in a THPS4 level on a Mali-G68, but the game fell to 36 to
     // 45 frames a second; with one it stays at 50 and shows 12 or 13)
-    const bool behind = g_running_late.load(std::memory_order_relaxed) || static_cast<std::int32_t>(g_posted_presents.load(std::memory_order_relaxed) - shown) > 0;
+    // PS2_FRAMESKIP_QUEUE=<n>: pictures that may wait for the screen before the next is left out (default 0, as above). A faster drawing path (the card
+    // path's deferred draws, PS2_GPU_HW_DEFER) can afford 1.
+    static const std::int32_t queue = [] {
+        const std::string v = os::env("PS2_FRAMESKIP_QUEUE");
+        return v.empty() ? 0 : std::max(0, std::atoi(v.c_str()));
+    }();
+    // PS2_FRAMESKIP_LATE=0: lateness alone does not leave a picture out while none waits for the screen (the drawing is keeping up; with
+    // the card path's deferred draws THPS4 otherwise locks into one picture of four although the graphics chip is half idle)
+    static const bool late_alone = os::env("PS2_FRAMESKIP_LATE") != "0";
+    const std::int32_t waiting = static_cast<std::int32_t>(g_posted_presents.load(std::memory_order_relaxed) - shown);
+    const bool behind = (g_running_late.load(std::memory_order_relaxed) && (late_alone || waiting > 0)) || waiting > queue;
     if (!behind || g_skipped_in_row >= kMaxSkipped) {
         g_skipped_in_row = 0;
         return false;
