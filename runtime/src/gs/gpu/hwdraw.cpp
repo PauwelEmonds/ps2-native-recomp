@@ -285,6 +285,7 @@ bool g_log = false;     // PS2_GPU_HW_LOG=1: why write-backs happen
 bool g_check = false;   // pipelines are made inside an error scope and a failure is reported (nullptr)
 bool g_eager = false;   // PS2_GPU_HW_EAGER=1: write back and reload every target after every batch (the slow, obviously right bookkeeping every lazy result is checked against)
 float g_round = 0.496f;  // PS2_GPU_HW_ROUND=<levels> (default just under half a level, 0 = off): the offset used to make the card's rounding to nearest come out as the chip's cut
+bool g_darken = true;  // PS2_GPU_HW_DARKEN=0: the blend Cd * (1 - c) stays on the painter (on the card it can be one level of 255 off)
 unsigned g_probe = 0;   // PS2_GPU_HW_PROBE=<n>: measuring aid for the direct fetch (see PROBE in hw.wgsl)
 std::vector<Batch> g_batches;
 std::vector<Pre> g_pres;
@@ -561,6 +562,9 @@ bool blend_of(const std::uint32_t *s, Look &l) {
     else if (a == 2 && b == 0 && d == 1) exact ? (void)(l.src = kOne, l.dst = kOne, l.op = 2, l.premul = 2) : (void)(l.src = cf, l.dst = kOne, l.op = 2);
     else if (a == 0 && b == 1 && d == 2) l.src = cf, l.dst = cf, l.op = 1;
     else if (a == 0 && b == 2 && d == 2) exact ? (void)(l.src = kOne, l.dst = kZero, l.premul = 1) : (void)(l.src = cf, l.dst = kZero);
+    // (0 - Cd) * c + Cd = Cd * (1 - c): darkening what is there (THPS4 lays its shadow on the ground so). Not exact: the chip's product of the
+    // target and the factor is cut down, the card's is rounded (at most one level of 255 apart); the shader cannot do it, it does not see Cd.
+    else if (a == 2 && b == 1 && d == 1 && g_darken) l.src = kZero, l.dst = ci;
     else {
         l.why = "blend equation";
         return false;
@@ -577,7 +581,9 @@ Look classify(const std::uint32_t *s, bool decodable) {
     if ((modes >> 28) & 3u) { l.why = "scan mask"; return l; }
     if (fpsm != 0 && fpsm != 1 && fpsm != 2 && fpsm != 0x0A) { l.why = "frame format"; return l; }
     const bool zte = flags & 512u;
-    if (zte && s[6] != 0x31) { l.why = "depth format"; return l; }
+    // depth test "always" without depth writes does not touch the depth buffer: its format does not matter (THPS4's shadow texture, Z16)
+    const bool zuse = zte && !(((modes >> 8) & 3u) == 1 && (flags & 32u));
+    if (zuse && s[6] != 0x31) { l.why = "depth format"; return l; }
     if ((flags & 2u) && !decodable) { l.why = "texture window or size"; return l; }
     l.mask = 0;
     if (fpsm <= 1) {
@@ -4828,6 +4834,7 @@ bool live_init(Context &ctx) {
     g_onepass = os::env("PS2_GPU_HW_ONEPASS") == "1";
     g_defer = os::env("PS2_GPU_HW_DEFER") == "1" && !g_onepass;
     g_edge_clamp = os::env("PS2_GPU_HW_EDGE_CLAMP") == "1";
+    g_darken = os::env("PS2_GPU_HW_DARKEN") != "0";
     if (g_defer) std::fprintf(stderr, "[hw-live] PS2_GPU_HW_DEFER=1: the card's draws are gathered into as few render passes as the order allows\n");
     if (g_onepass) std::fprintf(stderr, "[hw-live] PS2_GPU_HW_ONEPASS=1: a measuring aid, the card's draws at the end of each submit, no loads or write-backs (the picture is wrong)\n");
     g_check_chunk = g_pool ? 1024u : 0u;  // chunks only pay when helpers can take them at once (PS2_HW_CHECK_CHUNK=<shapes>, 0: one chunk per run)

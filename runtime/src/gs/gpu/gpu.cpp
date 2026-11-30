@@ -947,7 +947,53 @@ struct CacheEntry {
 WGPUBuffer g_cache = nullptr;
 std::vector<std::uint32_t> g_cache_copy;
 std::deque<CacheEntry> g_cache_ring;
-std::unordered_multimap<std::uint64_t, CacheEntry *> g_cache_index;
+// The upload cache's index: content key -> entry, an open-addressed table (linear probing, the key is a hash already). On a phone the
+// node-based multimap it replaces cost the window thread ~5 % in cache misses (THPS4: ~1,400 lookups a picture).
+struct CacheIndex {
+    struct Slot {
+        std::uint64_t key = 0;
+        CacheEntry *entry = nullptr;  // nullptr: empty; kGone: removed (the probe goes on past it)
+    };
+    static inline CacheEntry *const kGone = reinterpret_cast<CacheEntry *>(alignof(CacheEntry));
+    std::vector<Slot> slots;
+    std::size_t live = 0, gone = 0;
+    std::size_t home(std::uint64_t key) const { return static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ull) >> 40) & (slots.size() - 1); }
+    void rebuild(std::size_t size) {
+        std::vector<Slot> old;
+        old.swap(slots);
+        slots.assign(size, Slot{});
+        live = gone = 0;
+        for (const Slot &s : old)
+            if (s.entry && s.entry != kGone) add(s.key, s.entry);
+    }
+    void add(std::uint64_t key, CacheEntry *e) {
+        if (slots.empty()) slots.assign(1u << 16, Slot{});
+        if ((live + gone + 1) * 2 > slots.size()) rebuild(live * 4 > slots.size() ? slots.size() * 2 : slots.size());
+        for (std::size_t i = home(key);; i = (i + 1) & (slots.size() - 1))
+            if (!slots[i].entry || slots[i].entry == kGone) {
+                if (slots[i].entry == kGone) --gone;
+                slots[i] = {key, e};
+                ++live;
+                return;
+            }
+    }
+    void remove(std::uint64_t key, const CacheEntry *e) {
+        if (slots.empty()) return;
+        for (std::size_t i = home(key); slots[i].entry; i = (i + 1) & (slots.size() - 1))
+            if (slots[i].entry == e) {
+                slots[i].entry = kGone;
+                --live;
+                ++gone;
+                return;
+            }
+    }
+    template <typename Fn> bool find(std::uint64_t key, Fn &&fn) const {  // fn(entry) for each entry of the key until it answers true
+        if (slots.empty()) return false;
+        for (std::size_t i = home(key); slots[i].entry; i = (i + 1) & (slots.size() - 1))
+            if (slots[i].entry != kGone && slots[i].key == key && fn(*slots[i].entry)) return true;
+        return false;
+    }
+} g_cache_index;
 std::unordered_map<std::uint64_t, std::uint32_t> g_cache_seen;
 std::uint32_t g_cache_head = 0;
 std::uint64_t g_serial = 1;
@@ -972,16 +1018,13 @@ std::uint64_t content_key(const std::uint8_t *p, std::size_t n) {
 }
 
 bool cache_find(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, std::uint32_t &offset) {
-    const auto [first, last] = g_cache_index.equal_range(key);
-    for (auto it = first; it != last; ++it) {
-        CacheEntry &e = *it->second;
-        if (e.bytes != n || std::memcmp(g_cache_copy.data() + e.offset, bytes, n) != 0) continue;
+    return g_cache_index.find(key, [&](CacheEntry &e) {
+        if (e.bytes != n || std::memcmp(g_cache_copy.data() + e.offset, bytes, n) != 0) return false;
         e.used = g_serial;
         offset = e.offset;
         g_cache_uid = e.uid;
         return true;
-    }
-    return false;
+    });
 }
 
 bool cache_insert(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, std::uint32_t &offset) {
@@ -990,12 +1033,7 @@ bool cache_insert(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, s
     const auto evict_front = [] {
         CacheEntry &front = g_cache_ring.front();
         if (front.used == g_serial) return false;
-        const auto [first, last] = g_cache_index.equal_range(front.key);
-        for (auto it = first; it != last; ++it)
-            if (it->second == &front) {
-                g_cache_index.erase(it);
-                break;
-            }
+        g_cache_index.remove(front.key, &front);
         g_cache_ring.pop_front();
         return true;
     };
@@ -1015,7 +1053,7 @@ bool cache_insert(std::uint64_t key, const std::uint8_t *bytes, std::size_t n, s
     wt::write(g_queue, g_cache, static_cast<std::uint64_t>(offset) * 4, to, static_cast<std::uint64_t>(words) * 4);
     g_cache_ring.push_back({key, offset, words, n, g_serial, ++g_cache_uids});
     g_cache_uid = g_cache_uids;
-    g_cache_index.emplace(key, &g_cache_ring.back());
+    g_cache_index.add(key, &g_cache_ring.back());
     g_cache_head += words;
     return true;
 }
@@ -1226,6 +1264,33 @@ void id_upload(const std::uint32_t *rec, std::uint64_t content) {
     });
 }
 
+// An upload that changes nothing: every block it writes it writes whole, and every one of them already holds the number id_upload would give it now
+// (the same bytes, uploaded the same way to the same place, and nothing drew or copied over the page since). Graphics memory then already holds
+// these bytes, and the upload needs no work on the GPU. THPS4 uploads about 1,400 textures and palettes a picture, most of them the same again.
+bool upload_unchanged(const std::uint32_t *rec, std::uint64_t content) {
+    const std::uint32_t rrw = rec[5], done = rec[6], pixels = rec[7], psm = rec[2];
+    if (!rrw || !pixels) return false;
+    const std::uint32_t x0 = rec[3], x1 = rec[3] + rrw - 1, y0 = rec[4] + done / rrw, y1 = rec[4] + (done + pixels - 1) / rrw;
+    if (x1 > 2047 || y1 > 2047) return false;
+    const std::uint32_t full0 = rec[4] + (done + rrw - 1) / rrw, full_end = rec[4] + (done + pixels) / rrw;
+    const bool whole_words = psm != 0x01 && psm != 0x31 && psm != 0x1B && psm != 0x24 && psm != 0x2C;
+    if (!whole_words) return false;
+    std::uint64_t chunk = mix64(content, 0x0B10Cull);
+    for (int k : {0, 1, 2, 3, 4, 5, 6, 7, 9}) chunk = mix64(chunk, rec[k]);
+    chunk = mix64(chunk, rec[10] & 0x7FFFFFFFu);
+    std::uint32_t f[5];
+    fmt_words(psm, rec[0], rec[1], f);
+    bool same = true;
+    for_cells(f, x0, y0, x1, y1, [&](std::uint32_t b, std::uint32_t cx0, std::uint32_t cy0, std::uint32_t cx1, std::uint32_t cy1) {
+        if (!same) return;
+        const bool full = cx0 >= x0 && cx1 <= x1 && cy0 >= full0 && cy1 < full_end;
+        bool drawn = false;
+        same = full && block_id(b, drawn) == (mix64(chunk, b) | 1);
+    });
+    return same;
+}
+std::uint64_t g_uploads_skipped = 0, g_uploads_total = 0;
+
 std::uint64_t bytes_id(const std::uint8_t *p, std::size_t n) {
     std::uint64_t h = mix64(0xB17E5ull, n), v;
     std::size_t i = 0;
@@ -1416,6 +1481,8 @@ bool kept_room(std::uint32_t order, std::uint32_t &offset) {
     }
 }
 
+void lazy_stat_print();
+
 void dec_stat_frame() {
     if (!g_dec_stat || frame_count() % 300 != 0) return;
     const DecStat &c = g_dec_count;
@@ -1430,6 +1497,10 @@ void dec_stat_frame() {
                  static_cast<unsigned long long>(c.evicted), static_cast<unsigned long long>(c.refused), static_cast<unsigned long long>(c.in_place), static_cast<unsigned long long>(live),
                  static_cast<double>(words) * 4 / 1e6, static_cast<unsigned long long>(c.walks), static_cast<unsigned long long>(c.picture_walks),
                  static_cast<unsigned long long>(c.cells));
+    std::fprintf(stderr, "[upload-skip] last 300 frames: %llu of %llu uploads changed nothing and were left out (PS2_UPLOAD_SKIP=1)\n",
+                 static_cast<unsigned long long>(g_uploads_skipped), static_cast<unsigned long long>(g_uploads_total));
+    g_uploads_skipped = g_uploads_total = 0;
+    lazy_stat_print();
     g_dec_count = DecStat{};
 }
 
@@ -2263,6 +2334,48 @@ void finish_tiles(bool all) {
 // The tile helper may build the lists (tiles.hpp); see flush_batch.
 bool tiles_to_helper() { return tiles::threaded() && !g_live && !g_bench.capturing && !g_profile_out && !hw::enabled(); }
 
+bool lazy_need(const Range &r, int why);
+bool lazy_waiting_any();
+bool lazy_drop_cleared();
+std::uint64_t g_lazy_why_bytes[10] = {};  // PS2_UPLOAD_LAZY statistics: bytes applied for each reason (lazy_need, lazy_stat_print)
+void emit_pre();
+
+// PS2_UPLOAD_LAZY: the uploads waiting under what the batch reads and writes in memory are applied first (into g_pre; the caller emits):
+// its frame and depth, each texture decoded now (all of it) and each texture read from memory, not from a kept decoded copy (the part
+// the shapes reach: the batch's read ranges, which on the card path are the texels the shapes can touch). True when any was.
+bool lazy_need_batch() {
+    if (!lazy_waiting_any()) return false;
+    const Batch &b = g_batch;
+    bool any = lazy_drop_cleared();
+    any = lazy_need(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), 0) || any;
+    if (b.zte || b.zwrite) any = lazy_need(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), 0) || any;
+    const std::uint32_t setups = static_cast<std::uint32_t>(b.setups.size() / kSetupWords);
+    const bool mips = b.mips.size() / kMipWords == setups;
+    for (std::uint32_t i = 0; i < setups; ++i) {
+        const std::uint32_t *w = b.setups.data() + static_cast<std::size_t>(i) * kSetupWords;
+        if (!(w[0] & 2u)) continue;
+        if (mips) {  // the other mipmap levels are read from memory whatever the base level comes from (only filter settings: no other level)
+            const std::uint32_t *mip = b.mips.data() + static_cast<std::size_t>(i) * kMipWords;
+            if (const std::uint32_t top = mip_top_of(mip)) any = lazy_need(mip_range(w, mip, top), 2) || any;
+        }
+        bool decoding = false;
+        for (const Decode &d : g_decodes) decoding = decoding || d.setup == i;
+        const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+        if (decoding) {
+            any = lazy_need(region(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1), 1) || any;
+            continue;
+        }
+        if (w[24] != 0xFFFFFFFFu) continue;  // a kept decoded copy: memory is not read
+        const int tex_w = std::max(1 << tw, static_cast<int>(w[18] >> 16) + 1), tex_h = std::max(1 << th, static_cast<int>(w[19] >> 16) + 1);
+        const Range t = region(w[12], w[13], w[14], 0, 0, tex_w - 1, tex_h - 1);
+        for (const Range &r : g_batch_reads) {
+            const Range x{std::max(t.lo, r.lo), std::min(t.hi, r.hi)};
+            if (x.lo < x.hi) any = lazy_need(x, 2) || any;
+        }
+    }
+    return any;
+}
+
 void flush_batch() {
     Batch &b = g_batch;
     if (b.prims.empty()) {
@@ -2272,8 +2385,10 @@ void flush_batch() {
     const std::uint32_t prims = static_cast<std::uint32_t>(b.prims.size() / kPrimWords);
     if (g_live) {  // the card takes the batch, or the painter does and the card's pictures are told what it reads and writes
         static_assert(sizeof(Range) == 16, "the card path reads the texture ranges as pairs of 64-bit numbers");
-        if (b.route == 1 && g_card_decodes) {  // the card's textures: kept decoded copies, decoded now when new (in the command stream before the card's draws)
-            plan_decodes(prims, true);
+        if (b.route == 1) {  // the card's textures: kept decoded copies, decoded now when new (in the command stream before the card's draws)
+            if (g_card_decodes) plan_decodes(prims, true);
+            else g_decodes.clear();
+            if (lazy_need_batch()) emit_pre();  // PS2_UPLOAD_LAZY: what waits under what it reads and writes goes first
             if (!g_decodes.empty()) {
                 const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
                 for (const Decode &d : g_decodes) dispatch_linear(kDecode, d.words, push_params({setup_offset + d.setup * kSetupWords, d.offset, d.words}));
@@ -2290,6 +2405,8 @@ void flush_batch() {
                 stamp_pages(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), true);
                 if (b.zwrite) stamp_pages(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), true);
             }
+            mark_rendered(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy));  // pictures: no lazy uploads there (PS2_UPLOAD_LAZY)
+            if (b.zwrite) mark_rendered(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy));
             reset_batch();
             return;
         }
@@ -2310,6 +2427,7 @@ void flush_batch() {
     tiles::Job *const job = streamed ? streamed
                             : tiles_to_helper() && prims >= tiles::kMinJob && tiles::backlog() < tiles::kMaxBacklog ? tiles::start(b.prims.data(), prims) : nullptr;
     plan_decodes(prims, false);
+    if (lazy_need_batch()) emit_pre();  // PS2_UPLOAD_LAZY: what waits under what the batch reads and writes goes first
     const std::uint32_t prim_offset = static_cast<std::uint32_t>(b.prims.begin);  // the records stay where draw() wrote them (g_shapes, kept by commit() below); place_shapes adds the arena's size at submit
     const std::uint32_t setup_offset = arena_append(b.setups.data(), b.setups.size() * 4);
     // The mipmap table only when a setup of the batch has one (the draw program then reads it for every setup; prm 9 is ~0 otherwise)
@@ -2508,6 +2626,272 @@ void queue_pre(const PreOp &op) {
     g_pre.push_back(op);
 }
 
+// ---- Lazy uploads (PS2_UPLOAD_LAZY=1) ---------------------------------------------------------------------------------------------------
+// An upload's bytes go to graphics memory only when something reads those blocks: THPS4 streams ~2.8 MB of textures a picture through the
+// same memory, and the decode cache finds most of them again by their identities (worked out from the uploaded bytes, not from memory), so
+// most upload work on the GPU was never read. A waiting upload keeps a copy of its bytes and owns the blocks it was the last to write; a
+// later lazy upload that writes a block whole takes it over, and an upload left owning nothing is dropped. Whatever reads or writes memory
+// otherwise asks for its range first (lazy_need): every owner there is applied, together with every waiting upload that has since taken
+// over one of their blocks, in the order they came. The readers: a batch's frame and depth and the textures it reads from memory or decodes,
+// palette loads, local copies, the display, downloads, the depth round trip, a saved state. A loaded state drops everything waiting.
+struct Lazy {
+    std::uint64_t seq = 0;
+    std::uint32_t rec[11] = {};
+    std::uint32_t image = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    Range range;
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::uint16_t> blocks;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> preds;  // waiting uploads (id, seq) whose blocks this one overwrote: if they are applied, it is after them
+    std::uint32_t owned = 0;
+    bool live = false;
+};
+std::vector<Lazy> g_lazy;
+std::vector<std::uint32_t> g_lazy_free;
+std::vector<std::int32_t> g_lazy_owner;      // per block: the waiting upload that wrote it last, or -1
+std::uint32_t g_lazy_page_owned[512] = {};   // blocks of each page that a waiting upload owns (to skip whole pages quickly)
+std::uint32_t g_lazy_waiting = 0;
+std::uint64_t g_lazy_seq = 0;
+struct LazyStat {
+    std::uint64_t queued = 0, applied = 0, dropped = 0, queued_bytes = 0, applied_bytes = 0, dropped_bytes = 0;
+} g_lazy_stat;
+// what made waiting uploads go to memory, in bytes (the statistics line): 0 frame/depth of a batch, 1 a decode, 2 a texture read from memory,
+// 3 a palette load, 4 an upload over it, 5 a copy, 6 the display, 7 a download or state, 8 an upload written in part over it
+
+bool lazy_on() {
+    static const bool on = os::env("PS2_UPLOAD_LAZY") == "1";
+    return on && g_dec_on && g_decode && !g_tex_overrides_enabled && !hwcache::g_on && !g_bench.configured && g_scale == 1;
+}
+
+void lazy_release(std::uint32_t id) {
+    Lazy &u = g_lazy[id];
+    u.live = false;
+    u.bytes.clear();
+    u.bytes.shrink_to_fit();
+    u.blocks.clear();
+    u.preds.clear();
+    g_lazy_free.push_back(id);
+    --g_lazy_waiting;
+}
+
+void lazy_disown(std::uint32_t b) {
+    const std::int32_t o = g_lazy_owner[b];
+    if (o < 0) return;
+    g_lazy_owner[b] = -1;
+    --g_lazy_page_owned[b >> 5];
+    Lazy &u = g_lazy[static_cast<std::uint32_t>(o)];
+    if (--u.owned == 0) {
+        ++g_lazy_stat.dropped;
+        g_lazy_stat.dropped_bytes += u.bytes.size();
+        lazy_release(static_cast<std::uint32_t>(o));
+    }
+}
+
+// The waiting uploads `ids`, every one that took over a block of theirs since (it must come after them again) and every one still waiting that
+// they took a block over from (an upload writes its whole rectangle: applied later, the older one would overwrite the newer one's blocks),
+// applied in the order they came (into g_pre; the caller emits).
+void lazy_apply(std::vector<std::uint32_t> ids, int why) {
+    std::vector<std::uint8_t> in(g_lazy.size(), 0);
+    for (const std::uint32_t id : ids) in[id] = 1;
+    for (std::size_t k = 0; k < ids.size(); ++k) {
+        const Lazy &u = g_lazy[ids[k]];
+        for (const std::uint16_t b : u.blocks) {
+            const std::int32_t o = g_lazy_owner[b];
+            if (o >= 0 && !in[static_cast<std::uint32_t>(o)]) in[static_cast<std::uint32_t>(o)] = 1, ids.push_back(static_cast<std::uint32_t>(o));
+        }
+        for (const auto &[pid, pseq] : u.preds)
+            if (g_lazy[pid].live && g_lazy[pid].seq == pseq && !in[pid]) in[pid] = 1, ids.push_back(pid);
+    }
+    std::sort(ids.begin(), ids.end(), [](std::uint32_t a, std::uint32_t b) { return g_lazy[a].seq < g_lazy[b].seq; });
+    for (const std::uint32_t id : ids) {
+        Lazy &u = g_lazy[id];
+        PreOp op;
+        std::memcpy(op.rec, u.rec, sizeof u.rec);
+        op.rec[8] = arena_append(u.bytes.data(), u.bytes.size());
+        op.range = u.range;
+        op.x0 = u.x0, op.y0 = u.y0, op.x1 = u.x1, op.y1 = u.y1, op.image = u.image;
+        // As early among the queued uploads and palette loads as the order of memory allows: right after the last one that touches the same
+        // memory (anything queued that it must not overtake). THPS4 uploads its palettes together and loads them one by one later: put back
+        // where it would have been, an upload keeps company with the others instead of taking a GPU command of its own between two loads.
+        std::size_t at = 0;
+        for (std::size_t k = g_pre.size(); k-- > 0;)
+            if (g_pre[k].range.overlaps(op.range.lo, op.range.hi)) {
+                at = k + 1;
+                break;
+            }
+        g_pre.insert(g_pre.begin() + static_cast<std::ptrdiff_t>(at), op);
+        ++g_lazy_stat.applied;
+        g_lazy_stat.applied_bytes += u.bytes.size();
+        g_lazy_why_bytes[why] += u.bytes.size();
+        for (const std::uint16_t b : u.blocks)
+            if (g_lazy_owner[b] == static_cast<std::int32_t>(id)) {
+                g_lazy_owner[b] = -1;
+                --g_lazy_page_owned[b >> 5];
+            }
+        lazy_release(id);
+    }
+}
+
+// Memory [r.lo, r.hi) is about to be read or written by something else: what waits there is applied (into g_pre). True when anything was.
+bool lazy_need(const Range &r, int why) {
+    if (!g_lazy_waiting || r.hi <= r.lo) return false;
+    std::vector<std::uint32_t> ids;
+    const std::uint64_t first = r.lo >> 8, last = (r.hi - 1) >> 8;
+    for (std::uint64_t q = first; q <= last && q - first < 16384; ++q) {
+        const std::uint32_t b = static_cast<std::uint32_t>(q & 16383u);
+        if ((b & 31u) == 0 && !g_lazy_page_owned[b >> 5] && q + 31 <= last) {
+            q += 31;  // a page with nothing waiting
+            continue;
+        }
+        const std::int32_t o = g_lazy_owner[b];
+        if (o >= 0 && std::find(ids.begin(), ids.end(), static_cast<std::uint32_t>(o)) == ids.end()) ids.push_back(static_cast<std::uint32_t>(o));
+    }
+    if (ids.empty()) return false;
+    lazy_apply(std::move(ids), why);
+    return true;
+}
+
+bool lazy_need_all() { return lazy_need(Range{0, kMemorySize}, 7); }
+bool lazy_waiting_any() { return g_lazy_waiting != 0; }
+
+// The shapes at the start of the batch that write every pixel of their rectangle in full (a clear: a sprite without texture, blending, alpha
+// or destination alpha test, scan mask or frame mask, depth test off or "always", in a 32- or 16-bit frame) overwrite the blocks that lie
+// wholly inside it. A waiting upload all of whose blocks lie there is dropped: it can
+// never be read. One that reaches out of it is left for lazy_need (applied before the batch: applied later, it would overwrite the clear).
+// THPS4 clears its shadow texture (0x3E00, where textures and palettes stream through during the picture) before drawing the shadow.
+bool lazy_drop_cleared() {
+    const Batch &b = g_batch;
+    if (!g_lazy_waiting || (b.fpsm != PSMCT32 && b.fpsm != PSMCT16 && b.fpsm != PSMCT16S)) return false;
+    std::vector<std::uint8_t> cleared;
+    const std::size_t nprims = b.prims.size() / kPrimWords;
+    for (std::size_t k = 0; k < nprims; ++k) {
+        const std::uint32_t *r = b.prims.data() + k * kPrimWords;
+        const std::uint32_t *w = b.setups.data() + static_cast<std::size_t>(r[0]) * kSetupWords;
+        const std::uint32_t flags = w[0], modes = w[7];
+        const bool overwrite = (r[1] & kKindMask) == 1 && !(flags & (2u | 8u | 64u | 128u | 1024u)) && w[4] == 0 && ((modes >> 28) & 3u) == 0 &&
+                               (!(flags & 512u) || ((modes >> 8) & 3u) == 1);
+        if (!overwrite) break;
+        // a sprite's box is exactly the pixels it covers (draw(): from ceil of its first corner to ceil of its second minus one, inside the scissor)
+        const int x0 = static_cast<int>(r[2] & 0xFFFFu), x1 = static_cast<int>(r[3] & 0xFFFFu), y0 = static_cast<int>(r[2] >> 16), y1 = static_cast<int>(r[3] >> 16);
+        if (x0 > x1 || y0 > y1) continue;
+        if (cleared.empty()) cleared.assign(16384, 0);
+        std::uint32_t f[5];
+        fmt_words(b.fpsm, b.fbp, b.fbw, f);
+        for_cells(f, static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y0), static_cast<std::uint32_t>(x1), static_cast<std::uint32_t>(y1),
+                  [&](std::uint32_t blk, std::uint32_t cx0, std::uint32_t cy0, std::uint32_t cx1, std::uint32_t cy1) {
+                      if (static_cast<int>(cx0) >= x0 && static_cast<int>(cx1) <= x1 && static_cast<int>(cy0) >= y0 && static_cast<int>(cy1) <= y1) cleared[blk & 16383u] = 1;
+                  });
+    }
+    if (cleared.empty()) return false;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> preds;  // older uploads the dropped ones took blocks from: applied before the clear (below)
+    for (std::uint32_t id = 0; id < g_lazy.size(); ++id) {
+        Lazy &u = g_lazy[id];
+        if (!u.live) continue;
+        bool inside = !u.blocks.empty();
+        for (const std::uint16_t blk : u.blocks) inside = inside && cleared[blk];
+        if (!inside) continue;
+        preds.insert(preds.end(), u.preds.begin(), u.preds.end());
+        for (const std::uint16_t blk : u.blocks)
+            if (g_lazy_owner[blk] == static_cast<std::int32_t>(id)) {
+                g_lazy_owner[blk] = -1;
+                --g_lazy_page_owned[blk >> 5];
+            }
+        ++g_lazy_stat.dropped;
+        g_lazy_stat.dropped_bytes += u.bytes.size();
+        lazy_release(id);
+    }
+    // a predecessor that is not dropped too, applied after the clear, would write its whole rectangle over it: it goes first
+    std::vector<std::uint32_t> ids;
+    for (const auto &[pid, pseq] : preds)
+        if (g_lazy[pid].live && g_lazy[pid].seq == pseq && std::find(ids.begin(), ids.end(), pid) == ids.end()) ids.push_back(pid);
+    if (ids.empty()) return false;
+    lazy_apply(std::move(ids), 9);
+    return true;
+}
+
+void lazy_stat_print() {
+    const LazyStat &ls = g_lazy_stat;
+    if (ls.queued)
+        std::fprintf(stderr, "[upload-lazy] last 300 frames: %llu uploads waited (%.1f MB), %llu applied (%.1f MB), %llu dropped unread (%.1f MB); %u waiting now\n",
+                     static_cast<unsigned long long>(ls.queued), static_cast<double>(ls.queued_bytes) / 1e6, static_cast<unsigned long long>(ls.applied),
+                     static_cast<double>(ls.applied_bytes) / 1e6, static_cast<unsigned long long>(ls.dropped), static_cast<double>(ls.dropped_bytes) / 1e6, g_lazy_waiting);
+    if (ls.queued)
+        std::fprintf(stderr, "[upload-lazy] applied for: frame/depth %.1f MB, decode %.1f, texture read %.1f, palette %.1f, upload %.1f, copy %.1f, display %.1f, download %.1f, part-written %.1f\n",
+                     g_lazy_why_bytes[0] / 1e6, g_lazy_why_bytes[1] / 1e6, g_lazy_why_bytes[2] / 1e6, g_lazy_why_bytes[3] / 1e6, g_lazy_why_bytes[4] / 1e6, g_lazy_why_bytes[5] / 1e6,
+                     g_lazy_why_bytes[6] / 1e6, g_lazy_why_bytes[7] / 1e6, g_lazy_why_bytes[8] / 1e6, g_lazy_why_bytes[9] / 1e6);
+    std::fill(std::begin(g_lazy_why_bytes), std::end(g_lazy_why_bytes), 0);
+    g_lazy_stat = LazyStat{};
+}
+
+void lazy_drop_all() {
+    for (std::uint32_t id = 0; id < g_lazy.size(); ++id)
+        if (g_lazy[id].live) lazy_release(id);
+    std::fill(g_lazy_owner.begin(), g_lazy_owner.end(), -1);
+    std::memset(g_lazy_page_owned, 0, sizeof g_lazy_page_owned);
+}
+
+// The upload (rec as queue_upload builds it, offset unused) becomes a waiting one; false when it cannot (the caller uploads it as before).
+bool lazy_queue(const std::uint32_t *rec, const std::uint8_t *bytes, std::size_t n, const Range &range, std::uint32_t image) {
+    const std::uint32_t rrw = rec[5], done = rec[6], pixels = rec[7], psm = rec[2];
+    if (!rrw || !pixels) return false;
+    const std::uint32_t x0 = rec[3], x1 = rec[3] + rrw - 1, y0 = rec[4] + done / rrw, y1 = rec[4] + (done + pixels - 1) / rrw;
+    if (x1 > 2047 || y1 > 2047) return false;
+    const bool whole_words = psm != 0x01 && psm != 0x31 && psm != 0x1B && psm != 0x24 && psm != 0x2C;
+    if (!whole_words || rendered(range)) return false;  // a picture's pages: the card's pictures and the painter's batches go by the order of memory writes
+    if (g_lazy_owner.empty()) g_lazy_owner.assign(16384, -1);
+    const std::uint32_t full0 = rec[4] + (done + rrw - 1) / rrw, full_end = rec[4] + (done + pixels) / rrw;
+    std::uint32_t f[5];
+    fmt_words(psm, rec[0], rec[1], f);
+    std::vector<std::uint16_t> blocks;
+    std::vector<std::uint32_t> partial_owners;
+    for_cells(f, x0, y0, x1, y1, [&](std::uint32_t b, std::uint32_t cx0, std::uint32_t cy0, std::uint32_t cx1, std::uint32_t cy1) {
+        const bool full = cx0 >= x0 && cx1 <= x1 && cy0 >= full0 && cy1 < full_end;
+        blocks.push_back(static_cast<std::uint16_t>(b & 16383u));
+        const std::int32_t o = g_lazy_owner[b & 16383u];
+        if (!full && o >= 0) partial_owners.push_back(static_cast<std::uint32_t>(o));
+    });
+    if (!partial_owners.empty()) {  // a block written in part keeps what waits there: that goes first
+        std::sort(partial_owners.begin(), partial_owners.end());
+        partial_owners.erase(std::unique(partial_owners.begin(), partial_owners.end()), partial_owners.end());
+        lazy_apply(partial_owners, 8);
+    }
+    std::uint32_t id;
+    if (!g_lazy_free.empty()) {
+        id = g_lazy_free.back();
+        g_lazy_free.pop_back();
+    } else {
+        id = static_cast<std::uint32_t>(g_lazy.size());
+        g_lazy.emplace_back();
+    }
+    Lazy &u = g_lazy[id];
+    u.seq = ++g_lazy_seq;
+    std::memcpy(u.rec, rec, sizeof u.rec);
+    u.rec[8] = 0;
+    u.rec[10] &= 0x7FFFFFFFu;  // the bytes come from the arena when it is applied, not from the upload cache
+    u.image = image, u.x0 = x0, u.y0 = y0, u.x1 = x1, u.y1 = y1;
+    u.range = range;
+    u.bytes.assign(bytes, bytes + n);
+    u.owned = 0;
+    u.live = true;
+    ++g_lazy_waiting;
+    for (const std::uint16_t b : blocks) {
+        const std::int32_t o = g_lazy_owner[b];
+        if (o == static_cast<std::int32_t>(id)) continue;
+        if (o >= 0) {  // written whole now (one written in part was applied above)
+            const std::pair<std::uint32_t, std::uint64_t> pred{static_cast<std::uint32_t>(o), g_lazy[static_cast<std::uint32_t>(o)].seq};
+            if (std::find(u.preds.begin(), u.preds.end(), pred) == u.preds.end()) u.preds.push_back(pred);
+            lazy_disown(b);
+        }
+        g_lazy_owner[b] = static_cast<std::int32_t>(id);
+        ++g_lazy_page_owned[b >> 5];
+        ++u.owned;
+    }
+    u.blocks = std::move(blocks);
+    ++g_lazy_stat.queued;
+    g_lazy_stat.queued_bytes += n;
+    if (!u.owned) lazy_release(id);
+    return true;
+}
+
 void submit(WGPUTextureView present_view);
 
 std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uint32_t lead_bits) {
@@ -2541,6 +2925,39 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     } else if (g_tex_overrides_enabled && im.done == 0 && n >= 64) {
         upload_key = content_key(bytes, n);
     }
+    ++g_uploads_total;
+    // PS2_UPLOAD_SKIP=1 (off by default): THPS4 gains nothing from it (0.5 % of its uploads; it streams its textures through the same memory,
+    // so a place holds another texture each time), and the check costs the window thread a walk over every upload's blocks.
+    static const bool skip_same = os::env("PS2_UPLOAD_SKIP") == "1";
+    if (skip_same && g_dec_on && !g_tex_overrides_enabled && !hwcache::g_on && !(hw::enabled() && !g_live)) {
+        const std::uint64_t content = source ? mix64(g_cache_uid, 0xCAC4Eull) : n < kCacheMinBytes ? bytes_id(bytes, n) : 0;
+        const std::uint32_t probe[11] = {im.dbp, im.dbw, im.dpsm, im.dsax, im.dsay, im.rrw, im.done, pixels, 0, lead_bits, im.bpp};
+        if (content && upload_unchanged(probe, content)) {  // memory holds these bytes already: no work for the GPU
+            ++g_uploads_skipped;
+            im.done += pixels;
+            return used;
+        }
+    }
+    if (lazy_on()) {  // PS2_UPLOAD_LAZY=1: the bytes wait until something reads these blocks
+        const std::uint32_t lrec[11] = {im.dbp, im.dbw, im.dpsm, im.dsax, im.dsay, im.rrw, im.done, pixels, 0, lead_bits, im.bpp | source};
+        const std::uint32_t lfirst = im.done / im.rrw, llast = (im.done + pixels - 1) / im.rrw;
+        Range lrange = region(im.dbp, im.dbw, im.dpsm, static_cast<int>(im.dsax), static_cast<int>(im.dsay + lfirst), static_cast<int>(im.dsax + im.rrw - 1), static_cast<int>(im.dsay + llast));
+        std::uint32_t lo = 16384, hi = 0;
+        if (for_each_block(im.dbp, im.dbw, im.dpsm, im.dsax, im.dsay + lfirst, im.dsax + im.rrw - 1, im.dsay + llast, [&](std::uint32_t blk) {
+                lo = std::min(lo, blk);
+                hi = std::max(hi, blk);
+            }) && lo <= hi && hi - lo < 8192)
+            lrange = Range{static_cast<std::uint64_t>(lo) * 256, static_cast<std::uint64_t>(hi + 1) * 256};
+        g_why = kWhyUpload;
+        if (batch_conflict(lrange, false)) emit_all();  // as queue_pre: an open batch that reads or writes this memory goes first
+        g_why = kWhyFlush;
+        if (lazy_queue(lrec, bytes, n, lrange, im.id)) {
+            if (g_dec_on) id_upload(lrec, source ? mix64(g_cache_uid, 0xCAC4Eull) : n < kCacheMinBytes ? bytes_id(bytes, n) : fresh_id());
+            if (g_live) hw::pal_upload(im.dbp, im.dbw, im.dpsm, im.dsax, im.dsay, im.rrw, im.done, pixels, static_cast<std::uint32_t>(lead_bits), im.bpp, bytes, size, lrange.lo, lrange.hi);
+            im.done += pixels;
+            return used;
+        }
+    }
     if (!source) offset = arena_append(bytes, n);
     const std::uint32_t rec[11] = {im.dbp, im.dbw, im.dpsm, im.dsax, im.dsay, im.rrw, im.done, pixels, offset, lead_bits, im.bpp | source};
     std::memcpy(op.rec, rec, sizeof rec);
@@ -2564,6 +2981,7 @@ std::uint64_t queue_upload(const std::uint8_t *bytes, std::size_t size, std::uin
     op.y1 = im.dsay + last;
     op.image = im.id;
     const Range pal_range_of_upload = op.range;
+    lazy_need(op.range, 4);  // what waits there goes first (an upload written in part over it, or one this one overwrites)
     queue_pre(op);
     if (g_tex_overrides_enabled) {
         if (op.range.lo < op.range.hi) {
@@ -4837,7 +5255,7 @@ void draw(const State &st, const Vertex *v, int count) {
         // texels the shape can really reach (texel_rect, the same rectangle the frame feedback test above trusts) instead of the whole texture.
         Range read = tex;
         int rect[4];
-        if (g_live && !cache.mip_top && texel_rect(setup, v, count, prim, fst, rect, true)) read = region(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3]);
+        if (g_live && !cache.mip_top && rendered(tex) && texel_rect(setup, v, count, prim, fst, rect, true)) read = region(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3]);
         if (g_batch_reads.empty() || g_batch_reads.back().lo != read.lo || g_batch_reads.back().hi != read.hi) {
             bool known = false;
             for (const Range &t : g_batch_reads) known = known || (t.lo <= read.lo && read.hi <= t.hi);
@@ -4918,6 +5336,12 @@ void local_copy(const State &s) {
     const std::uint64_t buf = s.bitbltbuf, pos = s.trxpos, reg = s.trxreg;
     const std::uint32_t w = static_cast<std::uint32_t>(reg) & 0xFFFu, h = static_cast<std::uint32_t>(reg >> 32) & 0xFFFu;
     if (!w || !h) return;
+    if (lazy_waiting_any()) {  // PS2_UPLOAD_LAZY: the copy reads its source and overwrites its destination: what waits there goes first
+        const int sx = static_cast<int>(pos) & 0x7FF, sy = static_cast<int>(pos >> 16) & 0x7FF, dx = static_cast<int>(pos >> 32) & 0x7FF, dy = static_cast<int>(pos >> 48) & 0x7FF;
+        bool any = lazy_need(pages(static_cast<std::uint32_t>(buf) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 16) & 0x3Fu, static_cast<std::uint32_t>(buf >> 24) & 0x3Fu, sx, sy, sx + static_cast<int>(w) - 1, sy + static_cast<int>(h) - 1), 5);
+        any = lazy_need(pages(static_cast<std::uint32_t>(buf >> 32) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 48) & 0x3Fu, static_cast<std::uint32_t>(buf >> 56) & 0x3Fu, dx, dy, dx + static_cast<int>(w) - 1, dy + static_cast<int>(h) - 1), 5) || any;
+        if (any) emit_pre();
+    }
     if (g_live) {  // the copy reads the source rectangle and overwrites the destination rectangle
         const int sx = static_cast<int>(pos) & 0x7FF, sy = static_cast<int>(pos >> 16) & 0x7FF, dx = static_cast<int>(pos >> 32) & 0x7FF, dy = static_cast<int>(pos >> 48) & 0x7FF;
         const Range from = pages(static_cast<std::uint32_t>(buf) & 0x3FFFu, static_cast<std::uint32_t>(buf >> 16) & 0x3Fu, static_cast<std::uint32_t>(buf >> 24) & 0x3Fu, sx, sy, sx + static_cast<int>(w) - 1, sy + static_cast<int>(h) - 1);
@@ -4982,6 +5406,7 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
             }) && lo <= hi && hi - lo < 64)
             op.range = Range{static_cast<std::uint64_t>(lo) * 256, static_cast<std::uint64_t>(hi + 1) * 256};
     }
+    lazy_need(op.range, 3);  // the palette is read from memory: a waiting upload there goes first (PS2_UPLOAD_LAZY)
     queue_pre(op);
     if (g_dec_on) id_clut(op.rec);
     if (g_live) hw::pal_clut(g_clut_slot, next, cbp, cpsm, csm, static_cast<std::uint32_t>(tex0 >> 56) & 0x1Fu, psm == PSMT8 || psm == PSMT8H);  // after queue_pre (a pending batch that overwrites the palette was flushed by it)
@@ -5066,6 +5491,7 @@ bool download_async(std::uint8_t *memory, std::uint32_t offset, std::uint32_t by
         g_pending.buffer = make_buffer(bytes, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
     }
     flush_all();
+    if (lazy_need(Range{offset, static_cast<std::uint64_t>(offset) + bytes}, 7)) emit_pre();  // PS2_UPLOAD_LAZY
     if (g_live) hw::live_position(static_cast<std::uint32_t>(g_commands.size())), hw::live_reader(offset, static_cast<std::uint64_t>(offset) + bytes);
     if (g_scale != 1) dispatch_linear(kResolve, bytes / 4, push_params({offset / 4}));
     submit();
@@ -5108,6 +5534,7 @@ bool finish_download(std::uint32_t serial) {
 
 void download(std::uint8_t *memory, std::uint32_t offset, std::uint32_t bytes) {
     flush_all();
+    if (lazy_need(Range{offset, static_cast<std::uint64_t>(offset) + bytes}, 7)) emit_pre();  // PS2_UPLOAD_LAZY
     if (g_live) hw::live_position(static_cast<std::uint32_t>(g_commands.size())), hw::live_reader(offset, static_cast<std::uint64_t>(offset) + bytes);
     if (g_scale == 1) {
         submit();
@@ -5144,6 +5571,10 @@ void copy_buffer(WGPUBuffer from, std::uint64_t from_offset, WGPUBuffer to, std:
 bool trip_supported() { return g_mode == Mode::primary && g_device && !g_live && !hwcache::g_on; }
 
 void trip_save(std::uint32_t slot, std::uint32_t offset, std::uint32_t bytes) {
+    if (lazy_need(Range{offset, static_cast<std::uint64_t>(offset) + bytes}, 7)) {  // PS2_UPLOAD_LAZY: the copy below reads memory as it is on the GPU now
+        emit_pre();
+        submit(nullptr);
+    }
     TripCopy &t = g_trip[slot % kTripSlots];
     const std::uint64_t size = static_cast<std::uint64_t>(bytes) * g_scale * g_scale;
     if (t.capacity < size) {
@@ -5186,6 +5617,7 @@ void trip_read(std::uint32_t slot, std::uint32_t bytes, std::uint8_t *out) {
 }
 
 void read_state(std::vector<std::uint32_t> &vram, std::uint32_t &scale, std::vector<std::uint32_t> &clut) {
+    lazy_need_all();  // PS2_UPLOAD_LAZY: a state holds all of memory
     flush_all();
     if (g_live) hw::live_position(static_cast<std::uint32_t>(g_commands.size())), hw::live_reader(0, kMemorySize);  // states are the judge: everything the card holds goes back first
     submit();
@@ -5197,6 +5629,7 @@ void read_state(std::vector<std::uint32_t> &vram, std::uint32_t &scale, std::vec
 }
 
 void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, const std::vector<std::uint32_t> &clut) {
+    lazy_drop_all();  // PS2_UPLOAD_LAZY: memory is replaced, nothing that waited counts any more
     wait_idle();
     ++g_picture_epoch;
     if (stat::g_on) stat::state_loaded();
@@ -5575,6 +6008,13 @@ struct FakeStatus {
 // rectangle of the second read circuit that goes over it (all zero when there is none).
 // The display kernel's work: the picture comes from a card target when one holds it current, else from memory (after what the card holds newer there is written back).
 void push_display(const DisplaySource &src, std::uint32_t scratch_at, std::uint32_t param) {
+    if (lazy_waiting_any()) {  // PS2_UPLOAD_LAZY: the picture is read from memory: what waits there goes first
+        const int rows = src.halved ? static_cast<int>((src.height + 1) / 2) : static_cast<int>(src.height);
+        bool any = lazy_need(pages(src.fbp, src.fbw, src.psm, static_cast<int>(src.dbx), static_cast<int>(src.dby), static_cast<int>(src.dbx + src.width) - 1, static_cast<int>(src.dby) + rows - 1), 6);
+        const DisplayOverlay &ov = src.overlay;
+        if (ov.active) any = lazy_need(pages(ov.fbp, ov.fbw, ov.psm, static_cast<int>(ov.dbx), static_cast<int>(ov.dby), static_cast<int>(ov.dbx + ov.width) - 1, static_cast<int>(ov.dby + ov.height) - 1), 6) || any;
+        if (any) emit_pre();
+    }
     if (g_live) {
         const DisplayOverlay &o = src.overlay;
         hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
