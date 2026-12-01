@@ -6,52 +6,67 @@
 @group(1) @binding(0) var color_out: texture_storage_2d<rgba8unorm, write>;
 @group(1) @binding(0) var color_in: texture_2d<f32>;
 @group(1) @binding(0) var depth_in: texture_depth_2d;
+@group(1) @binding(0) var depth_in_ms: texture_depth_multisampled_2d;
 
+// At the inner resolution (SCALE > 1) the target's texture has SCALE x SCALE pixels for every console pixel, and graphics memory holds as many
+// samples of every word (gs.wgsl): pixel (X, Y) of the texture is sample (Y % SCALE) * SCALE + X % SCALE of console pixel (X / SCALE, Y / SCALE).
 @compute @workgroup_size(8, 8)
 fn hw_load(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= prm(3u) || gid.y >= prm(4u)) {
+    if (gid.x >= prm(3u) * SCALE || gid.y >= prm(4u) * SCALE) {
         return;
     }
-    let x = prm(1u) + gid.x;
-    let y = prm(2u) + gid.y;
+    let hx = prm(1u) * SCALE + gid.x;
+    let hy = prm(2u) * SCALE + gid.y;
     var s: Setup;
     s.fpsm = data[prm(0u) + 3u];
-    let c = read_frame(s, addr(fmt_at(prm(0u) + 30u), x, y), 0u);
-    textureStore(color_out, vec2<i32>(i32(x), i32(y)), vec4<f32>(vec4<u32>(c & 0xFFu, (c >> 8u) & 0xFFu, (c >> 16u) & 0xFFu, c >> 24u)) / 255.0);
+    let c = read_frame(s, addr(fmt_at(prm(0u) + 30u), hx / SCALE, hy / SCALE), (hy % SCALE) * SCALE + hx % SCALE);
+    textureStore(color_out, vec2<i32>(i32(hx), i32(hy)), vec4<f32>(vec4<u32>(c & 0xFFu, (c >> 8u) & 0xFFu, (c >> 16u) & 0xFFu, c >> 24u)) / 255.0);
 }
 
 @compute @workgroup_size(8, 8)
 fn hw_store(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= prm(3u) || gid.y >= prm(4u)) {
+    if (gid.x >= prm(3u) * SCALE || gid.y >= prm(4u) * SCALE) {
         return;
     }
-    let x = prm(1u) + gid.x;
-    let y = prm(2u) + gid.y;
+    let hx = prm(1u) * SCALE + gid.x;
+    let hy = prm(2u) * SCALE + gid.y;
     var s: Setup;
     s.fpsm = data[prm(0u) + 3u];
-    let t = textureLoad(color_in, vec2<i32>(i32(x), i32(y)), 0);
+    let t = textureLoad(color_in, vec2<i32>(i32(hx), i32(hy)), 0);
     let o = vec4<u32>(clamp(t * 255.0 + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
-    write_frame(s, addr(fmt_at(prm(0u) + 30u), x, y), 0u, o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u), 0u);
+    write_frame(s, addr(fmt_at(prm(0u) + 30u), hx / SCALE, hy / SCALE), (hy % SCALE) * SCALE + hx % SCALE, o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u), 0u);
 }
 
 // hw_store_z writes the render target's depth back into the depth buffer's memory (24-bit depth in the low bits of each word, the top byte stays).
 @compute @workgroup_size(8, 8)
 fn hw_store_z(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= prm(3u) * SCALE || gid.y >= prm(4u) * SCALE) {
+        return;
+    }
+    let hx = prm(1u) * SCALE + gid.x;
+    let hy = prm(2u) * SCALE + gid.y;
+    let d = textureLoad(depth_in, vec2<i32>(i32(hx), i32(hy)), 0);
+    store(addr(fmt_at(prm(0u) + 35u), hx / SCALE, hy / SCALE), (hy % SCALE) * SCALE + hx % SCALE, u32(clamp(d * 16777216.0, 0.0, 16777215.0)));
+}
+
+// the same for a multisampled depth (PS2_GPU_HW_MSAA): its first sample
+@compute @workgroup_size(8, 8)
+fn hw_store_z_ms(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= prm(3u) || gid.y >= prm(4u)) {
         return;
     }
     let x = prm(1u) + gid.x;
     let y = prm(2u) + gid.y;
-    let d = textureLoad(depth_in, vec2<i32>(i32(x), i32(y)), 0);
+    let d = textureLoad(depth_in_ms, vec2<i32>(i32(x), i32(y)), 0);
     store(addr(fmt_at(prm(0u) + 35u), x, y), 0u, u32(clamp(d * 16777216.0, 0.0, 16777215.0)));
 }
 
 // hw_display: the display kernel of gs.wgsl, reading a target's picture instead of graphics memory. Same parameters as `display` (prm 0 to 8);
-// only for 32-bit and 24-bit pictures without the second read circuit. The scale is 1 on this path.
+// only for 32-bit and 24-bit pictures without the second read circuit. At the inner resolution it writes the target's pixels as they are.
 @compute @workgroup_size(8, 8)
 fn hw_display(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let w = prm(5u);
-    let h = prm(6u);
+    let w = prm(5u) * SCALE;
+    let h = prm(6u) * SCALE;
     if (gid.x >= w || gid.y >= h) {
         return;
     }
@@ -59,7 +74,7 @@ fn hw_display(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (prm(7u) != 0u) {
         sy = gid.y / 2u;
     }
-    let t = textureLoad(color_in, vec2<i32>(i32(prm(3u) + gid.x), i32(prm(4u) + sy)), 0);
+    let t = textureLoad(color_in, vec2<i32>(i32(prm(3u) * SCALE + gid.x), i32(prm(4u) * SCALE + sy)), 0);
     let o = vec4<u32>(clamp(t * 255.0 + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
     scratch[prm(8u) + gid.y * w + gid.x] = o.x | (o.y << 8u) | (o.z << 16u) | 0xFF000000u;
 }

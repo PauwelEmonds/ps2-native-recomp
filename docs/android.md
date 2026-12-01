@@ -66,6 +66,23 @@ bilinear lookups (`PS2_BLIT_FAST=0` turns that off): 2.5 to 3 ms a picture on a 
 22 to 27 ms for the same look read pixel by pixel. The looks with smoothed edges still cost it 4.5 ms or more a picture. A
 keys.ini written by an older build keeps the look it names (`look = crisp`); F2 or the quick menu changes it.
 
+A game folder can hold `widescreen.txt`: patch lines in the `--patches` format (`place address bytes value`, hex) that make the
+game draw a wide picture. While widescreen is on they are written every frame, and when it goes off every word gets back what
+the game had written there last. The build bakes the file into the app (`PS2_WIDESCREEN_PATCHES`), and on Android widescreen is
+then on by default; on the PC `--widescreen` or the line `widescreen = on` in keys.ini turns it on. The quick menu's Widescreen
+entry changes it while playing and writes the keys.ini line. For THPS4 two words do it: the screen aspect the game keeps at
+0x2D29BC (4/3; its projection keeps the horizontal view and works out the vertical one from it) set to 16/9, and the zoom factor
+every camera's field of view goes through at 0x2D29A4 (1) set to 4/3, so the view gets wider and stays as high as on a 4:3
+screen. The score and other 2D parts of the picture are stretched with it.
+
+3D shapes get smooth edges on Android: where the card draws (`PS2_GPU_HW=1`), a picture that gets depth-tested 3D is drawn with
+4 samples a pixel (multisampling, `PS2_GPU_HW_MSAA=4`) and resolved into the picture the rest of the program reads. A phone's
+tiled graphics chip keeps the samples in its tile memory; on the Galaxy A54 it costs about 5 ms a picture in a THPS4 level
+(drawing 10.3 instead of 5.9 ms; the display copy and the shadow texture stay single-sampled, which saved 3 ms more), in play
+35 to 42 game frames and 20 to 24 pictures a second against 41 to 49 and 23 to 24 without. The
+quick menu's "Smooth 3D edges" and the line `msaa = on` or `off` in keys.ini choose it for the next start. A higher inner
+resolution (`PS2_SCALE=2`) works on the card path too, but on that phone the game then ran at 12 to 20 of its 50 frames a second.
+
 A phone's graphics chip is usually what limits a game here, so on Android the frame skip is on (`PS2_FRAMESKIP=0` turns it
 off, `PS2_FRAMESKIP=1` turns it on elsewhere; runtime/src/gs/gs.cpp): while the game is more than half a frame behind the
 clock, the next picture is not drawn and not shown, at most three in a row; uploads, copies and palettes still go to graphics

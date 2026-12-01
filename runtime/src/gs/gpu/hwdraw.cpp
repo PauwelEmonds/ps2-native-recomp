@@ -9,7 +9,9 @@
 // How to turn it on. Set the environment variable PS2_GPU_HW=1 before starting ps2run (nothing else; with it unset no code of this path runs, no shader of it is
 // compiled and the device does not ask for its extra feature). The start-up log then shows a "[hw-live]" line, and the program ends with a summary of what the card
 // drew and what stayed on the painter ("painter keeps: ..."). On Windows the path picks Vulkan (the card path was faster there than on Direct3D 12 in the one test made);
-// PS2_GPU_BACKEND still wins. It needs the internal scale 1 (no PS2_SCALE); at another scale the painter draws everything. The browser build compiles this file as empty stubs.
+// PS2_GPU_BACKEND still wins. At an inner resolution (PS2_SCALE 2 to 4) the card's pictures are that many times larger and match the painter's samples
+// (memory holds SCALE x SCALE samples a pixel; g_live_scale). PS2_GPU_HW_MSAA=4 draws the pictures that get depth-tested 3D with 4 samples a pixel (scale 1
+// only; g_msaa). The browser build compiles this file as empty stubs.
 //
 // What works. Plain shapes: textured (palettes included) or not, alpha test, depth test and write, the common blend forms, textures that are pictures the game drew itself
 // (sampled directly from the card's picture). Not on the card, drawn by the painter: lines and points, a blend factor taken from the destination alpha, colour
@@ -490,8 +492,10 @@ WGPUStringView sv(const char *s) { return WGPUStringView{s, WGPU_STRLEN}; }
 struct Vtx {
     float x, y, z, r, g, b, a, s, t, q, fog;
     std::uint32_t si;
+    float dz;          // the depth step from the shape's first corner (the chip's own: whole z0 plus the whole part of the step, hwdraw.wgsl fs_q)
+    std::uint32_t z0;  // the first corner's depth, a whole number
 };
-static_assert(sizeof(Vtx) == 48);
+static_assert(sizeof(Vtx) == 56);
 
 // How one setup (one state of the chip's registers) is drawn by the card.
 enum Factor { kZero, kOne, kSrcA, kInvSrcA, kConst, kInvConst };
@@ -1138,10 +1142,12 @@ double shape_pixels(const std::uint32_t *r) {
     return (r[1] & 3u) == 0 ? std::fabs(0.5 / f(r[10])) : w * h;
 }
 
-void corner(std::vector<Vtx> &out, float x, float y, double z, std::uint32_t colour, float s, float t, float q, float fog, std::uint32_t si) {
+void corner(std::vector<Vtx> &out, float x, float y, double z, std::uint32_t colour, float s, float t, float q, float fog, std::uint32_t si,
+            std::uint32_t z0 = 0, float dz = 0.0f) {
     Vtx v;
     v.x = x, v.y = y;
     v.z = static_cast<float>(std::clamp(z, 0.0, 16777215.0) / 16777216.0);
+    v.z0 = z0, v.dz = dz;
     v.r = static_cast<float>(colour & 0xFFu), v.g = static_cast<float>((colour >> 8) & 0xFFu), v.b = static_cast<float>((colour >> 16) & 0xFFu), v.a = static_cast<float>(colour >> 24);
     v.s = s, v.t = t, v.q = q, v.fog = fog;
     v.si = si;
@@ -1895,6 +1901,11 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
 
 }  // namespace
 
+namespace live {
+extern std::uint32_t g_live_scale;  // the inner resolution of the card's pictures (below, with make_gen)
+extern std::uint32_t g_msaa;        // samples per pixel of the card's pictures (PS2_GPU_HW_MSAA, below with make_gen)
+}
+
 namespace {
 
 struct Gpu {
@@ -1906,6 +1917,8 @@ struct Gpu {
     WGPUShaderModule render_module = nullptr;
     WGPUComputePipeline load = nullptr, store = nullptr, store_z = nullptr, display = nullptr;  // display: the picture of a target into the display buffer
     WGPUBindGroupLayout store_z_layout = nullptr;
+    WGPUBindGroupLayout store_z_ms_layout = nullptr;  // PS2_GPU_HW_MSAA: a multisampled depth
+    WGPUComputePipeline store_z_ms = nullptr;
     std::map<std::uint32_t, WGPURenderPipeline> pipelines;
     std::map<std::uint64_t, WGPUBindGroup> groups;  // (target drawn on << 32 | target sampled or ~0) -> render bind group
     WGPUTexture dummy = nullptr;
@@ -1933,9 +1946,9 @@ WGPUBlendFactor factor_of(std::uint32_t f) {
 // One render pipeline per combination of blend, depth state and colour mask; `depth_only` is the second draw of a two-draw shape.
 // with async set the pipeline is made in the background (wgpuDeviceCreateRenderPipelineAsync) and the answer is nullptr until it is ready;
 // the live path routes a shape to the painter meanwhile. The keys that were needed are written to games/<name>/hw/pipelines.txt and made at the next start.
-std::uint32_t pipe_key(const Look &l, bool depth_only, bool alpha_only) {
+std::uint32_t pipe_key(const Look &l, bool depth_only, bool alpha_only, bool ms = false) {
     const bool dual = g_dual && l.alpha_two && !depth_only && !alpha_only;
-    return (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22);
+    return ((ms ? 1u : 0u) << 23) | (l.blend ? 1u : 0u) | (l.src << 1) | (l.dst << 4) | (l.op << 7) | (l.ztest << 9) | ((l.zwrite ? 1u : 0u) << 11) | (l.mask << 12) | ((l.two_pass ? 1u : 0u) << 16) | ((depth_only ? 1u : 0u) << 17) | ((alpha_only ? 1u : 0u) << 18) | ((dual ? 1u : 0u) << 19) | (l.premul << 20) | ((l.fix ? 1u : 0u) << 22);
 }
 std::mutex g_scope_mutex;
 std::set<std::uint32_t> g_pending;  // keys whose creation was started
@@ -1950,13 +1963,14 @@ void record_pipeline_key(std::uint32_t key) {
     std::snprintf(line, sizeof line, "%08x\n", key);
     out << line;
 }
-WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_only) {
+WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_only, bool ms = false) {
     const bool dual = g_dual && l.alpha_two && !depth_only && !alpha_only;
     Context &c = *g_gpu.ctx;
-    WGPUVertexAttribute attrs[6] = {};
-    const WGPUVertexFormat formats[6] = {WGPUVertexFormat_Float32x2, WGPUVertexFormat_Float32, WGPUVertexFormat_Float32x4, WGPUVertexFormat_Float32x3, WGPUVertexFormat_Float32, WGPUVertexFormat_Uint32};
-    const std::uint64_t offsets[6] = {0, 8, 12, 28, 40, 44};
-    for (int i = 0; i < 6; ++i) {
+    WGPUVertexAttribute attrs[8] = {};
+    const WGPUVertexFormat formats[8] = {WGPUVertexFormat_Float32x2, WGPUVertexFormat_Float32, WGPUVertexFormat_Float32x4, WGPUVertexFormat_Float32x3, WGPUVertexFormat_Float32, WGPUVertexFormat_Uint32,
+                                         WGPUVertexFormat_Float32, WGPUVertexFormat_Uint32};
+    const std::uint64_t offsets[8] = {0, 8, 12, 28, 40, 44, 48, 52};
+    for (int i = 0; i < 8; ++i) {
         attrs[i] = WGPU_VERTEX_ATTRIBUTE_INIT;
         attrs[i].format = formats[i];
         attrs[i].offset = offsets[i];
@@ -1965,7 +1979,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
     vbl.stepMode = WGPUVertexStepMode_Vertex;
     vbl.arrayStride = sizeof(Vtx);
-    vbl.attributeCount = 6;
+    vbl.attributeCount = 8;
     vbl.attributes = attrs;
     WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
     bs.color.operation = l.op == 0 ? WGPUBlendOperation_Add : l.op == 1 ? WGPUBlendOperation_Subtract : WGPUBlendOperation_ReverseSubtract;
@@ -1991,7 +2005,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     ds.format = WGPUTextureFormat_Depth32Float;
     ds.depthWriteEnabled = (depth_only ? true : alpha_only ? false : (l.zwrite && !l.two_pass)) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
     ds.depthCompare = l.ztest == 0 ? WGPUCompareFunction_Always : l.ztest == 1 ? WGPUCompareFunction_GreaterEqual : WGPUCompareFunction_Greater;
-    WGPUConstantEntry k[8];
+    WGPUConstantEntry k[9];
     for (auto &e : k) e = WGPU_CONSTANT_ENTRY_INIT;
     k[0].key = sv("DEPTH_ONLY");
     k[0].value = depth_only ? 1.0 : 0.0;
@@ -2015,10 +2029,13 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     rk.key = sv("RND");
     rk.value = static_cast<double>(g_round);
     k[7] = rk;
+    k[8].key = sv("SCALE");
+    k[8].value = static_cast<double>(live::g_live_scale);
     WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
     fs.module = g_gpu.render_module;
-    fs.entryPoint = sv(dual ? "fs_dual" : "fs");
-    fs.constantCount = 8;
+    // above the console's resolution the chip's whole-number depth (fs_q in hwdraw.wgsl)
+    const bool chip_z = live::g_live_scale > 1;
+    fs.entryPoint = sv(dual ? (chip_z ? "fs_dual_q" : "fs_dual") : (chip_z ? "fs_q" : "fs"));    fs.constantCount = 9;
     fs.constants = k;
     fs.targetCount = 1;
     fs.targets = &ct;
@@ -2032,7 +2049,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
     d.primitive.cullMode = WGPUCullMode_None;
     d.primitive.frontFace = WGPUFrontFace_CCW;
     d.depthStencil = &ds;
-    d.multisample.count = 1;
+    d.multisample.count = ms ? live::g_msaa : 1;
     d.multisample.mask = 0xFFFFFFFFu;
     d.fragment = &fs;
     std::lock_guard<std::mutex> scope_lock(g_scope_mutex);  // error scopes are the device's, not the thread's
@@ -2063,7 +2080,7 @@ WGPURenderPipeline build_pipeline(const Look &l, bool depth_only, bool alpha_onl
 }
 
 // The pipelines of the live path are made by one worker thread (wgpu-native's own wgpuDeviceCreateRenderPipelineAsync is not implemented in this release: it panics), the finished ones are taken over by the window thread.
-struct PipeJob { Look l; bool depth_only, alpha_only; std::uint32_t key; };
+struct PipeJob { Look l; bool depth_only, alpha_only; std::uint32_t key; bool ms = false; };
 struct PipeWorker {
     std::mutex m;
     std::condition_variable cv;
@@ -2084,7 +2101,7 @@ struct PipeWorker {
                         job = jobs.front();
                         jobs.pop_front();
                     }
-                    WGPURenderPipeline p = build_pipeline(job.l, job.depth_only, job.alpha_only);
+                    WGPURenderPipeline p = build_pipeline(job.l, job.depth_only, job.alpha_only, job.ms);
                     std::lock_guard<std::mutex> lk2(m);
                     done.emplace_back(job.key, p);
                 }
@@ -2111,18 +2128,18 @@ void drain_pipelines() {
     }
 }
 
-WGPURenderPipeline pipeline_for(const Look &l, bool depth_only, bool alpha_only = false, bool async = false) {
-    const std::uint32_t key = pipe_key(l, depth_only, alpha_only);
+WGPURenderPipeline pipeline_for(const Look &l, bool depth_only, bool alpha_only = false, bool async = false, bool ms = false) {
+    const std::uint32_t key = pipe_key(l, depth_only, alpha_only, ms);
     if (const auto it = g_gpu.pipelines.find(key); it != g_gpu.pipelines.end()) return it->second;
     if (async) {
         if (g_pending.count(key)) return nullptr;
         if (!g_pipe_worker) g_pipe_worker = new PipeWorker();
         g_pending.insert(key);
         record_pipeline_key(key);
-        g_pipe_worker->submit(PipeJob{l, depth_only, alpha_only, key});
+        g_pipe_worker->submit(PipeJob{l, depth_only, alpha_only, key, ms});
         return nullptr;
     }
-    WGPURenderPipeline p = build_pipeline(l, depth_only, alpha_only);
+    WGPURenderPipeline p = build_pipeline(l, depth_only, alpha_only, ms);
     g_gpu.pipelines[key] = p;
     return p;
 }
@@ -2171,6 +2188,9 @@ bool build_layouts(Context &c) {
     G.store_layout = make_layout(c, {sl});
     sl.texture.sampleType = WGPUTextureSampleType_Depth;
     G.store_z_layout = make_layout(c, {sl});
+    sl.texture.multisampled = true;
+    if (live::g_msaa > 1) G.store_z_ms_layout = make_layout(c, {sl});
+    sl.texture.multisampled = false;
     const auto pipeline_layout = [&](std::initializer_list<WGPUBindGroupLayout> ls) {
         std::vector<WGPUBindGroupLayout> v(ls);
         WGPUPipelineLayoutDescriptor d = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
@@ -2188,14 +2208,14 @@ bool build_layouts(Context &c) {
     WGPUConstantEntry scale = WGPU_CONSTANT_ENTRY_INIT;
     scale.key = sv("SCALE");
     scale.value = static_cast<double>(c.scale);
-    for (int which = 0; which < 4; ++which) {
+    for (int which = 0; which < (live::g_msaa > 1 ? 5 : 4); ++which) {
         WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-        d.layout = pipeline_layout({c.layout, which == 0 ? G.load_layout : which == 2 ? G.store_z_layout : G.store_layout});
+        d.layout = pipeline_layout({c.layout, which == 0 ? G.load_layout : which == 2 ? G.store_z_layout : which == 4 ? G.store_z_ms_layout : G.store_layout});
         d.compute.module = sync_module;
-        d.compute.entryPoint = sv(which == 0 ? "hw_load" : which == 1 ? "hw_store" : which == 2 ? "hw_store_z" : "hw_display");
+        d.compute.entryPoint = sv(which == 0 ? "hw_load" : which == 1 ? "hw_store" : which == 2 ? "hw_store_z" : which == 4 ? "hw_store_z_ms" : "hw_display");
         d.compute.constantCount = 1;
         d.compute.constants = &scale;
-        WGPUComputePipeline &p = which == 0 ? G.load : which == 1 ? G.store : which == 2 ? G.store_z : G.display;
+        WGPUComputePipeline &p = which == 0 ? G.load : which == 1 ? G.store : which == 2 ? G.store_z : which == 4 ? G.store_z_ms : G.display;
         p = wgpuDeviceCreateComputePipeline(c.device, &d);
         if (!p) return false;
     }
@@ -2841,6 +2861,9 @@ struct Gen {
     std::uint64_t id = 0;  // never reused, so a cached bind group can name the picture it samples
     WGPUTexture color = nullptr, depth = nullptr;
     WGPUTextureView color_view = nullptr, depth_view = nullptr;
+    WGPUTexture mcolor = nullptr;  // PS2_GPU_HW_MSAA: the multisampled colour (`color` is its resolved copy)
+    WGPUTextureView mcolor_view = nullptr;
+    WGPUBindGroup seed_group = nullptr;  // `color` for the seed pass that copies a load into the samples
     WGPUTexture shadow = nullptr;  // a copy of a box of the colour picture, for batches that sample the picture they draw on (made on first use)
     WGPUTextureView shadow_view = nullptr;
     WGPUBuffer view_buf = nullptr;
@@ -2861,6 +2884,9 @@ struct Gen {
         if (store_z_group) memlog::del_group(store_z_group);
         if (render_group) memlog::del_group(render_group);
         if (view_buf) memlog::del_buffer(view_buf);
+        if (seed_group) memlog::del_group(seed_group);
+        if (mcolor_view) wgpuTextureViewRelease(mcolor_view);
+        if (mcolor) memlog::del_texture(mcolor);
         if (color_view) wgpuTextureViewRelease(color_view);
         if (depth_view) wgpuTextureViewRelease(depth_view);
         if (color) memlog::del_texture(color);
@@ -2870,6 +2896,7 @@ struct Gen {
 
 struct Tgt {
     std::uint32_t fbp = 0, fbw = 0, fpsm = 0;
+    bool deep = false;  // a batch drew on it with a depth test (3D): with PS2_GPU_HW_MSAA its picture is multisampled
     bool paired = false;                // the depth picture belongs to the depth buffer (zbp, zpsm)
     std::uint32_t zbp = 0, zpsm = 0;
     std::uint32_t fmt[kSetupWords] = {};  // a setup of this target's batches: the format words the load and store shaders read
@@ -2924,7 +2951,7 @@ struct Live {
     WGPUBindGroup group = nullptr;
     WGPUTexture dummy_tex = nullptr;
     WGPUTextureView dummy_view = nullptr;
-    WGPURenderPipeline load_z = nullptr;
+    WGPURenderPipeline load_z = nullptr, load_z_ms = nullptr;  // the depth load, for a single-sample and a multisampled picture
     std::uint64_t bytes = 0, cap_bytes = 768ull << 20;
     std::map<std::uint64_t, std::pair<int, std::uint64_t>> heights;  // (fbp, fbw, fpsm) -> the tallest picture seen and when ("height memory")
     Stats st;
@@ -3071,7 +3098,18 @@ void forget_depth(Tgt &t) {
 }
 
 // ---- the GPU objects of a target
-std::unique_ptr<Gen> make_gen(int w, int h) {
+// The inner resolution (PS2_SCALE): a target's textures are g_live_scale times its size in console pixels. Everything else here counts console
+// pixels; the passes multiply rectangles and dispatches when they are recorded (encode), the shaders take SCALE.
+std::uint32_t g_live_scale = 1;
+// PS2_GPU_HW_MSAA=4: every picture is drawn with 4 samples a pixel (the card's multisampling: smooth edges at the console's resolution; on a phone's
+// tiled graphics chip the samples stay in the tile memory). The multisampled colour is the picture; the single-sample texture (`color`) is its
+// resolved copy, which is what the loads write, the write-backs, the display and the shapes that sample a picture read. A load is copied into the
+// samples right after it (g_seed). The depth is multisampled only; its write-back takes the first sample.
+std::uint32_t g_msaa = 1;
+WGPURenderPipeline g_seed = nullptr;
+WGPUBindGroupLayout g_seed_layout = nullptr;
+
+std::unique_ptr<Gen> make_gen(int w, int h, bool ms) {
     Context &c = *g_gpu.ctx;
     Gpu &G = g_gpu;
     auto g = std::make_unique<Gen>();
@@ -3079,17 +3117,32 @@ std::unique_ptr<Gen> make_gen(int w, int h) {
     g->w = w, g->h = h, g->id = ++ids;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.dimension = WGPUTextureDimension_2D;
-    td.size = {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 1};
+    td.size = {static_cast<std::uint32_t>(w) * g_live_scale, static_cast<std::uint32_t>(h) * g_live_scale, 1};
     td.mipLevelCount = 1;
     td.sampleCount = 1;
     td.format = WGPUTextureFormat_RGBA8Unorm;
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
     g->color = memlog::new_texture(c.device, &td);
+    td.sampleCount = ms ? g_msaa : 1;
     td.format = WGPUTextureFormat_Depth32Float;
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
     g->depth = memlog::new_texture(c.device, &td);
     g->color_view = wgpuTextureCreateView(g->color, nullptr);
     g->depth_view = wgpuTextureCreateView(g->depth, nullptr);
+    if (ms) {
+        td.format = WGPUTextureFormat_RGBA8Unorm;
+        td.usage = WGPUTextureUsage_RenderAttachment;
+        g->mcolor = memlog::new_texture(c.device, &td);
+        g->mcolor_view = wgpuTextureCreateView(g->mcolor, nullptr);
+        WGPUBindGroupEntry se = WGPU_BIND_GROUP_ENTRY_INIT;
+        se.binding = 0;
+        se.textureView = g->color_view;
+        WGPUBindGroupDescriptor sd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        sd.layout = g_seed_layout;
+        sd.entryCount = 1;
+        sd.entries = &se;
+        g->seed_group = memlog::new_group(c.device, &sd);
+    }
     g->view_buf = make_buffer(c, 16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
     const float wh[4] = {static_cast<float>(w), static_cast<float>(h), 0, 0};
     wgpuQueueWriteBuffer(c.queue, g->view_buf, 0, wh, sizeof wh);
@@ -3104,7 +3157,7 @@ std::unique_ptr<Gen> make_gen(int w, int h) {
     d.layout = G.store_layout;
     g->store_group = memlog::new_group(c.device, &d);
     te.textureView = g->depth_view;
-    d.layout = G.store_z_layout;
+    d.layout = ms ? G.store_z_ms_layout : G.store_z_layout;
     g->store_z_group = memlog::new_group(c.device, &d);
     LV.bytes += static_cast<std::uint64_t>(w) * h * 8;
     return g;
@@ -3114,7 +3167,7 @@ void make_shadow(Gen &g) {
     if (g.shadow) return;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.dimension = WGPUTextureDimension_2D;
-    td.size = {static_cast<std::uint32_t>(g.w), static_cast<std::uint32_t>(g.h), 1};
+    td.size = {static_cast<std::uint32_t>(g.w) * g_live_scale, static_cast<std::uint32_t>(g.h) * g_live_scale, 1};
     td.mipLevelCount = 1;
     td.sampleCount = 1;
     td.format = WGPUTextureFormat_RGBA8Unorm;
@@ -3148,8 +3201,9 @@ void ensure_gen(Tgt &t, int need_h, std::uint64_t frame) {
     const int rows = static_cast<int>(page_rows(t.fpsm));
     int h = std::min(2048, (need_h + rows - 1) / rows * rows);
     if (const auto it = LV.heights.find(key); it != LV.heights.end() && frame < it->second.second + 600) h = std::max(h, it->second.first);
-    if (t.g && t.g->h >= need_h && t.g->w == w) return;
-    if (t.g) {  // growth: what the old picture holds newer goes to memory, the new picture is loaded from there
+    const bool ms = g_msaa > 1 && t.deep;
+    if (t.g && t.g->h >= need_h && t.g->w == w && (t.g->mcolor != nullptr) == ms) return;
+    if (t.g) {  // growth (or the first 3D batch with PS2_GPU_HW_MSAA): what the old picture holds newer goes to memory, the new picture is loaded from there
         ++LV.st.growths;
         store_all(t, LV.st.by_grow);
         retire(t);
@@ -3158,7 +3212,7 @@ void ensure_gen(Tgt &t, int need_h, std::uint64_t frame) {
     }
     auto &slot = LV.heights[key];
     slot = {std::max(h, slot.first), frame};
-    t.g = make_gen(w, std::max(h, t.g ? t.g->h : 0));
+    t.g = make_gen(w, std::max(h, t.g ? t.g->h : 0), ms);
 }
 
 Tgt *find_target(std::uint32_t fbp, std::uint32_t fbw, std::uint32_t fpsm) {
@@ -3194,17 +3248,19 @@ std::uint64_t g_waited_routes = 0;  // setups the painter drew only because thei
 bool g_async_pipes = false;  // PS2_GPU_HW_ASYNC=0 builds a pipeline on first use and waits for it
 bool g_route_waits = false;  // the last pipelines_ok answered false only because a pipeline is still being made
 // 1 ready, 0 failed, -1 still being made
-int pipe_state(const Look &l, bool depth_only, bool alpha_only) {
-    if (pipeline_for(l, depth_only, alpha_only, g_async_pipes)) return 1;
-    return g_pending.count(pipe_key(l, depth_only, alpha_only)) ? -1 : 0;
+int pipe_state(const Look &l, bool depth_only, bool alpha_only, bool ms = false) {
+    if (pipeline_for(l, depth_only, alpha_only, g_async_pipes, ms)) return 1;
+    return g_pending.count(pipe_key(l, depth_only, alpha_only, ms)) ? -1 : 0;
 }
 bool pipelines_ok(const Look &l) {
     g_route_waits = false;
     int worst = 1;
     const auto take = [&](int st) { worst = st == 0 ? 0 : (worst == 0 ? 0 : std::min(worst, st)); };
-    take(pipe_state(l, false, false));
-    if (l.two_pass) take(pipe_state(l, true, false));
-    if (l.alpha_two && !g_dual) take(pipe_state(l, false, true));
+    for (int ms = 0; ms < (live::g_msaa > 1 ? 2 : 1); ++ms) {  // with PS2_GPU_HW_MSAA the multisampled kind too (which pictures get it is known only later)
+        take(pipe_state(l, false, false, ms));
+        if (l.two_pass) take(pipe_state(l, true, false, ms));
+        if (l.alpha_two && !g_dual) take(pipe_state(l, false, true, ms));
+    }
     g_route_waits = worst == -1;
     return worst == 1;
 }
@@ -3237,8 +3293,10 @@ void load_pipeline_keys() {
         const bool depth_only = (k >> 17) & 1u, alpha_only = (k >> 18) & 1u, dual = (k >> 19) & 1u;
         l.alpha_two = dual;  // the key only holds "dual" (alpha_two with dual-source blending); a key made without it has alpha_only set or alpha_two is not part of it
         l.premul = (k >> 20) & 3u, l.fix = (k >> 22) & 1u;
-        if (pipe_key(l, depth_only, alpha_only) != k) continue;  // made on a device without dual-source blending: not this one's key
-        if (!g_gpu.pipelines.count(k)) pipeline_for(l, depth_only, alpha_only, true), ++made;
+        const bool ms = (k >> 23) & 1u;
+        if (ms && g_msaa < 2) continue;  // multisampled, recorded with PS2_GPU_HW_MSAA
+        if (pipe_key(l, depth_only, alpha_only, ms) != k) continue;  // made on a device without dual-source blending: not this one's key
+        if (!g_gpu.pipelines.count(k)) pipeline_for(l, depth_only, alpha_only, true, ms), ++made;
     }
     // at the start the list is waited for, so that the first frames are drawn as they will be every time
     while (!g_pending.empty()) {
@@ -3655,6 +3713,7 @@ bool batch(const LiveBatch &b) {
     if (B.empty()) return true;
     Tgt &T = target_of(b.fbp, b.fbw, b.fpsm, b.setups);
     T.used = ++LV.use;
+    if (looks[b.prims[0]].ztest != 0) T.deep = true;
     ensure_gen(T, B.y1 + 1, b.frame);
     evict_for(&T);
     Gen &G = *T.g;
@@ -3856,18 +3915,39 @@ bool batch(const LiveBatch &b) {
         if (kind == 0) {
             for (int k = 0; k < 3; ++k) {
                 const double dz = k == 0 ? 0.0 : f(r[24 + k]);
-                corner(LV.vertices, f(r[4 + 2 * k]), f(r[5 + 2 * k]), static_cast<double>(r[24]) + dz, r[12 + k], f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]), static_cast<float>((r[11] >> (8 * k)) & 0xFFu), si);
+                corner(LV.vertices, f(r[4 + 2 * k]), f(r[5 + 2 * k]), static_cast<double>(r[24]) + dz, r[12 + k], f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]), static_cast<float>((r[11] >> (8 * k)) & 0xFFu), si,
+                       r[24], static_cast<float>(dz));
             }
         } else {
-            const float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
-            const float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]), q = f(r[20]), fog = static_cast<float>((r[11] >> 8) & 0xFFu);
+            float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
+            float s0 = f(r[15]), t0 = f(r[16]), s1 = f(r[18]), t1 = f(r[19]);
+            const float q = f(r[20]), fog = static_cast<float>((r[11] >> 8) & 0xFFu);
+            if (g_live_scale > 1) {
+                // At the inner resolution the painter covers whole console pixels with a sprite (the ones it covers at the console's size,
+                // all their samples) and reads the texture at the centre of each sample (gs.wgsl). The vertex shader puts a sample of a
+                // triangle at the chip's corner of it, so a sprite's edges go to whole console pixels here (edge e at e - half a sample) and
+                // its texture positions to what the sprite's own gradient gives there; a sample centre at framebuffer position F is the
+                // sprite's position F - 0.5. Left as they were, the first column and row of a clear were missed (the shadow texture kept
+                // old bits there, and the shadow cast through them made rows on the pavement).
+                const float half = 0.5f / static_cast<float>(g_live_scale);
+                const auto snap = [&](float &a, float &b, float &ta, float &tb) {
+                    const float from = a, d = b - a, ta0 = ta, dt = tb - ta;
+                    const float lo = std::ceil(std::min(a, b)), hi = std::ceil(std::max(a, b));
+                    const auto at = [&](float e) { return d != 0.0f ? ta0 + (e - 0.5f - from) / d * dt : ta0; };
+                    const float na = d >= 0.0f ? lo : hi, nb = d >= 0.0f ? hi : lo;
+                    ta = at(na), tb = at(nb);
+                    a = na - half, b = nb - half;
+                };
+                snap(x0, x1, s0, s1);
+                snap(y0, y1, t0, t1);
+            }
             const double z = r[24];
-            corner(LV.vertices, x0, y0, z, r[13], s0, t0, q, fog, si);
-            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si);
-            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si);
-            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si);
-            corner(LV.vertices, x1, y1, z, r[13], s1, t1, q, fog, si);
-            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si);
+            corner(LV.vertices, x0, y0, z, r[13], s0, t0, q, fog, si, r[24]);
+            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si, r[24]);
+            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si, r[24]);
+            corner(LV.vertices, x1, y0, z, r[13], s1, t0, q, fog, si, r[24]);
+            corner(LV.vertices, x1, y1, z, r[13], s1, t1, q, fog, si, r[24]);
+            corner(LV.vertices, x0, y1, z, r[13], s0, t1, q, fog, si, r[24]);
         }
         const std::uint32_t n = static_cast<std::uint32_t>(LV.vertices.size() - before);
         cur.vertices += n;
@@ -4467,10 +4547,29 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
         case LOp::Display: {
             open_timed(op.kind == LOp::Load ? "card_load" : op.kind == LOp::Store ? "card_store" : op.kind == LOp::StoreZ ? "card_storez" : "card_display");
             const std::uint32_t offset = op.param * 256u;
-            wgpuComputePassEncoderSetPipeline(cp, op.kind == LOp::Load ? g_gpu.load : op.kind == LOp::Store ? g_gpu.store : op.kind == LOp::StoreZ ? g_gpu.store_z : g_gpu.display);
+            wgpuComputePassEncoderSetPipeline(cp, op.kind == LOp::Load ? g_gpu.load : op.kind == LOp::Store ? g_gpu.store : op.kind == LOp::StoreZ ? (op.g->mcolor ? g_gpu.store_z_ms : g_gpu.store_z) : g_gpu.display);
             wgpuComputePassEncoderSetBindGroup(cp, 0, LV.group, 1, &offset);
             wgpuComputePassEncoderSetBindGroup(cp, 1, op.kind == LOp::Load ? op.g->load_group : op.kind == LOp::StoreZ ? op.g->store_z_group : op.g->store_group, 0, nullptr);
-            wgpuComputePassEncoderDispatchWorkgroups(cp, op.x, op.y, 1);
+            wgpuComputePassEncoderDispatchWorkgroups(cp, op.x * g_live_scale, op.y * g_live_scale, 1);
+            if (op.kind == LOp::Load && op.g->mcolor_view) {  // what was loaded goes into every sample of the multisampled picture too
+                close();
+                const auto &pr = LV.params[op.param];
+                WGPURenderPassColorAttachment mc = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+                mc.view = op.g->mcolor_view;
+                mc.loadOp = WGPULoadOp_Load;
+                mc.storeOp = WGPUStoreOp_Store;
+                WGPURenderPassDescriptor sd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+                sd.colorAttachmentCount = 1;
+                sd.colorAttachments = &mc;
+                sd.timestampWrites = prof_writes("card_seed");
+                WGPURenderPassEncoder rp = memlog::begin_render(enc, &sd);
+                wgpuRenderPassEncoderSetPipeline(rp, g_seed);
+                wgpuRenderPassEncoderSetBindGroup(rp, 0, op.g->seed_group, 0, nullptr);
+                wgpuRenderPassEncoderSetScissorRect(rp, pr[1], pr[2], pr[3], pr[4]);
+                wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+                wgpuRenderPassEncoderEnd(rp);
+                wgpuRenderPassEncoderRelease(rp);
+            }
             break;
         }
         case LOp::LoadZ: {
@@ -4490,9 +4589,10 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             rd.depthStencilAttachment = &depth;
             rd.timestampWrites = prof_writes("card_loadz");
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
-            wgpuRenderPassEncoderSetPipeline(rp, LV.load_z);
+            wgpuRenderPassEncoderSetPipeline(rp, op.g->mcolor ? LV.load_z_ms : LV.load_z);
             wgpuRenderPassEncoderSetBindGroup(rp, 0, grp, 0, nullptr);
-            wgpuRenderPassEncoderSetScissorRect(rp, op.rect[0], op.rect[1], op.rect[2], op.rect[3]);
+            const std::uint32_t s = g_live_scale;
+            wgpuRenderPassEncoderSetScissorRect(rp, op.rect[0] * s, op.rect[1] * s, op.rect[2] * s, op.rect[3] * s);
             wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
             wgpuRenderPassEncoderEnd(rp);
             wgpuRenderPassEncoderRelease(rp);
@@ -4504,8 +4604,9 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             from.texture = op.g->color;
             from.origin = {op.rect[0], op.rect[1], 0};
             to.texture = op.g->shadow;
+            from.origin = {op.rect[0] * g_live_scale, op.rect[1] * g_live_scale, 0};
             to.origin = from.origin;
-            const WGPUExtent3D size = {op.rect[2], op.rect[3], 1};
+            const WGPUExtent3D size = {op.rect[2] * g_live_scale, op.rect[3] * g_live_scale, 1};
             wgpuCommandEncoderCopyTextureToTexture(enc, &from, &to, &size);
             break;
         }
@@ -4513,7 +4614,8 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             close();
             Gen &g = *op.g;
             WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-            color.view = g.color_view;
+            color.view = g.mcolor_view ? g.mcolor_view : g.color_view;
+            if (g.mcolor_view) color.resolveTarget = g.color_view;
             color.loadOp = WGPULoadOp_Load;
             color.storeOp = WGPUStoreOp_Store;
             WGPURenderPassDepthStencilAttachment depth = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
@@ -4524,7 +4626,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
             rd.colorAttachmentCount = 1;
             rd.colorAttachments = &color;
             rd.depthStencilAttachment = &depth;
-            rd.timestampWrites = prof_writes("card_draw");
+            rd.timestampWrites = prof_writes(g.mcolor ? "card_draw_ms" : "card_draw");
             WGPURenderPassEncoder rp = memlog::begin_render(enc, &rd);
             wgpuRenderPassEncoderSetVertexBuffer(rp, 0, LV.vbuf, 0, WGPU_WHOLE_SIZE);
             wgpuRenderPassEncoderSetBindGroup(rp, 0, op.src ? src_group_of(g, *op.src) : render_group_of(g, nullptr), 0, nullptr);
@@ -4543,7 +4645,8 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
                 }
                 LV.st.runs += r.cuts.size();
                 if (std::memcmp(cur_sc, r.scissor, sizeof cur_sc) != 0) {
-                    wgpuRenderPassEncoderSetScissorRect(rp, r.scissor[0], r.scissor[1], r.scissor[2], r.scissor[3]);
+                    const std::uint32_t s = g_live_scale;
+                    wgpuRenderPassEncoderSetScissorRect(rp, r.scissor[0] * s, r.scissor[1] * s, r.scissor[2] * s, r.scissor[3] * s);
                     std::memcpy(cur_sc, r.scissor, sizeof cur_sc);
                 }
                 if (r.look.blend && (r.look.src == kConst || r.look.src == kInvConst || r.look.dst == kConst || r.look.dst == kInvConst) && cur_bc != r.look.constant) {
@@ -4552,7 +4655,7 @@ WGPUComputePassEncoder live_encode(WGPUCommandEncoder enc, std::uint32_t upto, W
                     cur_bc = r.look.constant;
                 }
                 const auto draw = [&](bool depth_only, bool alpha_only, std::uint32_t first, std::uint32_t vertices) {
-                    if (WGPURenderPipeline p = pipeline_for(r.look, depth_only, alpha_only)) {
+                    if (WGPURenderPipeline p = pipeline_for(r.look, depth_only, alpha_only, false, g.mcolor != nullptr)) {
                         if (p != cur_pipe) wgpuRenderPassEncoderSetPipeline(rp, p), cur_pipe = p;
                         wgpuRenderPassEncoderDraw(rp, vertices, 1, first, 0);
                         ++LV.st.draws;
@@ -4804,9 +4907,60 @@ void memlog_report(void *instance, void *queue, std::uint64_t frame) {
 
 bool live_init(Context &ctx) {
     using namespace live;
-    if (ctx.scale != 1) {
-        std::fprintf(stderr, "[hw-live] needs the internal scale 1: the painter draws everything\n");
-        return false;
+    g_live_scale = std::clamp<std::uint32_t>(ctx.scale, 1u, 4u);
+    if (g_live_scale != 1) std::fprintf(stderr, "[hw-live] the card's pictures at %ux the console's size (PS2_SCALE)\n", g_live_scale);
+    if (const std::string m = os::env("PS2_GPU_HW_MSAA"); m == "4" || m == "2") {
+        if (g_live_scale != 1) std::fprintf(stderr, "[hw-live] PS2_GPU_HW_MSAA needs the internal scale 1: not used\n");
+        else g_msaa = static_cast<std::uint32_t>(m[0] - '0'), std::fprintf(stderr, "[hw-live] the card's pictures with %u samples a pixel (PS2_GPU_HW_MSAA)\n", g_msaa);
+    }
+    if (g_msaa > 1) {  // the seed: the single-sample picture into every sample of the multisampled one, in a rectangle (the scissor)
+        static const char kSeed[] =
+            "@group(0) @binding(0) var src: texture_2d<f32>;\n"
+            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {\n"
+            "    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n"
+            "    return vec4<f32>(p * 2.0 - vec2<f32>(1.0, 1.0), 0.0, 1.0);\n"
+            "}\n"
+            "@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {\n"
+            "    return textureLoad(src, vec2<i32>(pos.xy), 0);\n"
+            "}\n";
+        WGPUShaderSourceWGSL ws = WGPU_SHADER_SOURCE_WGSL_INIT;
+        ws.code = WGPUStringView{kSeed, sizeof kSeed - 1};
+        WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        md.nextInChain = &ws.chain;
+        WGPUShaderModule module = wgpuDeviceCreateShaderModule(ctx.device, &md);
+        WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        e.binding = 0;
+        e.visibility = WGPUShaderStage_Fragment;
+        e.texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+        e.texture.viewDimension = WGPUTextureViewDimension_2D;
+        WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        ld.entryCount = 1;
+        ld.entries = &e;
+        g_seed_layout = wgpuDeviceCreateBindGroupLayout(ctx.device, &ld);
+        WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        pld.bindGroupLayoutCount = 1;
+        pld.bindGroupLayouts = &g_seed_layout;
+        WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(ctx.device, &pld);
+        WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
+        ct.format = WGPUTextureFormat_RGBA8Unorm;
+        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+        fs.module = module;
+        fs.entryPoint = sv("fs");
+        fs.targetCount = 1;
+        fs.targets = &ct;
+        WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        d.layout = pl;
+        d.vertex.module = module;
+        d.vertex.entryPoint = sv("vs");
+        d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        d.primitive.cullMode = WGPUCullMode_None;
+        d.multisample.count = g_msaa;
+        d.multisample.mask = 0xFFFFFFFFu;
+        d.fragment = &fs;
+        g_seed = wgpuDeviceCreateRenderPipeline(ctx.device, &d);
+        wgpuPipelineLayoutRelease(pl);
+        wgpuShaderModuleRelease(module);
+        if (!g_seed) g_msaa = 1;
     }
     LV.ctx = ctx;
     g_gpu.ctx = &LV.ctx;
@@ -4862,6 +5016,11 @@ bool live_init(Context &ctx) {
         fs.module = g_gpu.render_module;
         fs.entryPoint = sv("fs_load_z");
         fs.targetCount = 0;
+        WGPUConstantEntry zk = WGPU_CONSTANT_ENTRY_INIT;
+        zk.key = sv("SCALE");
+        zk.value = static_cast<double>(g_live_scale);
+        fs.constantCount = 1;
+        fs.constants = &zk;
         WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
         d.layout = g_gpu.render_pl;
         d.vertex.module = g_gpu.render_module;
@@ -4872,6 +5031,11 @@ bool live_init(Context &ctx) {
         d.multisample.count = 1;
         d.multisample.mask = 0xFFFFFFFFu;
         d.fragment = &fs;
+        if (g_msaa > 1) {
+            d.multisample.count = g_msaa;
+            LV.load_z_ms = memlog::new_rpipe(ctx.device, &d);
+            d.multisample.count = 1;
+        }
         wgpuDevicePushErrorScope(ctx.device, WGPUErrorFilter_Validation);
         LV.load_z = memlog::new_rpipe(ctx.device, &d);
         bool done = false, bad = false;

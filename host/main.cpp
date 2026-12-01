@@ -883,6 +883,19 @@ int main(int argc, char **argv) {
     game_dir = game_dir.lexically_normal();
     ps2::g_options.game_dir = ps2::os::utf8(game_dir);
     apply_game_env(game_dir);
+    // The game's widescreen patches (written while widescreen is on: --widescreen, the 'widescreen' line of keys.ini, the quick menu):
+    // <game folder>/widescreen.txt, else PS2_WIDESCREEN_PATCHES (the Android app bakes the file into it: android/app/build.gradle).
+    {
+        std::string text;
+        if (!game_dir.empty()) {
+            std::ifstream in(game_dir / "widescreen.txt", std::ios::binary);
+            if (in) text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        if (text.empty()) text = ps2::os::env("PS2_WIDESCREEN_PATCHES");
+        if (const std::size_t n = ps2::add_widescreen_patches(text))
+            std::fprintf(stderr, "[widescreen] %zu patch%s for a wide picture, written while widescreen is on (now %s)\n", n, n == 1 ? "" : "es",
+                         ps2::g_options.widescreen ? "on" : "off");
+    }
     const std::filesystem::path data_dir = game_dir.empty() ? program_file.parent_path() : game_dir;
 
 #ifdef PS2_WINDOW

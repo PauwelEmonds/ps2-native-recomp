@@ -16,6 +16,12 @@ if (!generated.isDirectory()) {
 // (games/<name>/env-android.txt, e.g. a drawing path that pays off on a phone's graphics chip): GameActivity sets them
 def envFiles = [file("../../games/${game}/env.txt"), file("../../games/${game}/env-android.txt")]
 def gameEnv = envFiles.findAll { it.isFile() }.collectMany { f -> f.readLines().collect { it.trim() }.findAll { it.startsWith('PS2_') && it.contains('=') } }.join('\n')
+// the game's widescreen patches (games/<name>/widescreen.txt, which ps2run reads on the PC) as PS2_WIDESCREEN_PATCHES, lines joined by ';'
+def wideFile = file("../../games/${game}/widescreen.txt")
+if (wideFile.isFile()) {
+    def wide = wideFile.readLines().collect { it.replaceAll('#.*', '').trim() }.findAll { !it.isEmpty() }.join(';')
+    if (!wide.isEmpty()) gameEnv = (gameEnv.isEmpty() ? '' : gameEnv + '\n') + 'PS2_WIDESCREEN_PATCHES=' + wide
+}
 
 // The app's icon: games/<name>/icon.png (e.g. the cover; games/ is never committed), else Android's plain one. The picture is
 // made square (its edge rows or columns stretched over the rest, not the picture itself) and becomes an adaptive icon: a

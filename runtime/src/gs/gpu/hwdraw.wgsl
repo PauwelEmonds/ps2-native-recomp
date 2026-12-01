@@ -14,6 +14,8 @@ struct VIn {
     @location(3) st: vec3<f32>,
     @location(4) fog: f32,
     @location(5) si: u32,
+    @location(6) dz: f32,
+    @location(7) z0: u32,
 }
 
 struct VOut {
@@ -22,6 +24,8 @@ struct VOut {
     @location(1) st: vec3<f32>,
     @location(2) fog: f32,
     @location(3) @interpolate(flat) si: u32,
+    @location(4) dz: f32,
+    @location(5) @interpolate(flat) z0: u32,
 }
 
 @group(0) @binding(0) var<storage, read> setups: array<u32>;
@@ -39,6 +43,7 @@ override BMODE: u32 = 0u;  // 0 the card blends the colour as it is, 1 the colou
 override BFAC: u32 = 0u;  // the chip's factor C: 0 the shape's alpha, 1 FIX (setup word 9); both count 0x80 as 1.0 and may be larger
 override BINV: bool = false;  // BMODE 1: the card's factor for the colour is one minus the blend factor
 override RND: f32 = 0.0;  // BMODE 1: the shift, in levels of the result (PS2_GPU_HW_ROUND, 0 = off)
+override SCALE: u32 = 1u;  // the inner resolution (PS2_SCALE): the pictures are SCALE times the console's size, graphics memory holds SCALE x SCALE samples a pixel
 override DEPTH_ONLY: bool = false;  // the second draw of a shape whose depth write depends on its alpha test: depth only, discards what failed
 
 const STRIDE: u32 = 48u;
@@ -55,11 +60,16 @@ const CLUT_ENTRIES: u32 = 512u;
 @vertex
 fn vs(v: VIn) -> VOut {
     var o: VOut;
-    o.pos = vec4<f32>((v.pos.x + 0.5) / view.x * 2.0 - 1.0, 1.0 - (v.pos.y + 0.5) / view.y * 2.0, v.z, 1.0);
+    // The card samples a pixel at its centre, the chip at its top left corner: half a pixel. At the inner resolution the painter puts
+    // sample k of a console pixel at x + (k % SCALE) / SCALE (gs.wgsl, its first sample where the chip's is), so the shift is half a sample.
+    let half = 0.5 / f32(SCALE);
+    o.pos = vec4<f32>((v.pos.x + half) / view.x * 2.0 - 1.0, 1.0 - (v.pos.y + half) / view.y * 2.0, v.z, 1.0);
     o.col = v.col;
     o.st = v.st;
     o.fog = v.fog;
     o.si = v.si;
+    o.dz = v.dz;
+    o.z0 = v.z0;
     return o;
 }
 
@@ -149,12 +159,17 @@ fn axis_y(t: Tex, y: u32) -> Axis {
 
 // the raw texel (palette index, 16-bit colour or 32-bit colour) at one position, no branches, so the four taps of a bilinear sample can be in flight together
 fn raw_axes(t: Tex, ax: Axis, ay: Axis) -> u32 {
+    return raw_axes_k(t, ax, ay, 0u);
+}
+
+// the same for sample k of the pixel (graphics memory at the inner resolution holds SCALE x SCALE samples of every word)
+fn raw_axes_k(t: Tex, ax: Axis, ay: Axis, k: u32) -> u32 {
     let f = t.tf;
     let n = tables[f.table + ay.lo + ax.lo];
     let nbit = (f.bits >> 10u) & 1u;
     let a = ax.page + ay.page + (n >> nbit);
     let shift = (f.bits >> 11u) + (a & ((f.bits >> 8u) & 3u)) * 8u + (n & nbit) * 4u;
-    return (vram[(a & 0x3FFFFFu) >> 2u] >> shift) & f.mask;
+    return (vram[((a & 0x3FFFFFu) >> 2u) * SCALE * SCALE + k] >> shift) & f.mask;
 }
 
 // A texel of a picture the card holds (hw.cpp: same base address, same width, a format whose texel can be rebuilt from the four channels). The channels are
@@ -179,11 +194,12 @@ fn target_raw(t: Tex, x: i32, y: i32) -> u32 {
     return c.x | (c.y << 8u) | (c.z << 16u) | (c.w << 24u);
 }
 
-// edge_mem (setup word 41 bit 1): a texel past the picture's edge is read from graphics memory (the card path made sure memory is current there), not clamped to the edge
+// edge_mem (setup word 41 bit 1): a texel past the picture's edge is read from graphics memory (the card path made sure memory is current there), not clamped to the edge.
+// x and y are in the picture's own pixels: SCALE of them to a console pixel.
 fn target_texel(t: Tex, x: u32, y: u32, edge_mem: bool) -> vec4<f32> {
     let d = textureDimensions(src_tex);
     if (edge_mem && (x >= d.x || y >= d.y)) {
-        return texel_axes(t, axis_x(t, x), axis_y(t, y));
+        return texel_axes(t, axis_x(t, x / SCALE), axis_y(t, y / SCALE));
     }
     return unpack(convert(t, target_raw(t, i32(x), i32(y))));
 }
@@ -328,7 +344,10 @@ fn shade(in: VOut) -> Shaded {
             let x = u32(wrap_coord(i32(floor(u)), sw, mu, minu, maxu));
             let y = u32(wrap_coord(i32(floor(vv)), sh, mv, minv, maxv));
             if (from_target) {
-                t = target_texel(tex, x, y, edge_mem);
+                let s = i32(SCALE);
+                let sx = clamp(i32(floor(u * f32(SCALE))) - i32(floor(u)) * s, 0, s - 1);
+                let sy = clamp(i32(floor(vv * f32(SCALE))) - i32(floor(vv)) * s, 0, s - 1);
+                t = target_texel(tex, x * SCALE + u32(sx), y * SCALE + u32(sy), edge_mem);
             } else if (kept || !DIRECT) {
                 t = unpack(decoded[dec + (y << tw) + x]);
             } else {
@@ -349,11 +368,36 @@ fn shade(in: VOut) -> Shaded {
             var t10: vec4<f32>;
             var t01: vec4<f32>;
             var t11: vec4<f32>;
+            var wx = fx;
+            var wy = fy;
             if (from_target) {
-                t00 = target_texel(tex, xa, ya, edge_mem);
-                t10 = target_texel(tex, xb, ya, edge_mem);
-                t01 = target_texel(tex, xa, yb, edge_mem);
-                t11 = target_texel(tex, xb, yb, edge_mem);
+                if (SCALE == 1u) {
+                    t00 = target_texel(tex, xa, ya, edge_mem);
+                    t10 = target_texel(tex, xb, ya, edge_mem);
+                    t01 = target_texel(tex, xa, yb, edge_mem);
+                    t11 = target_texel(tex, xb, yb, edge_mem);
+                } else {
+                    // on the picture's own grid (SCALE pixels to a console pixel): a copy at the console's size stays sharp, as on the chip
+                    let s = i32(SCALE);
+                    let uh = u * f32(SCALE) - 0.5;
+                    let vh = vv * f32(SCALE) - 0.5;
+                    let hx = i32(floor(uh));
+                    let hy = i32(floor(vh));
+                    wx = uh - f32(hx);
+                    wy = vh - f32(hy);
+                    let gx0 = select((hx - (s - 1)) / s, hx / s, hx >= 0);
+                    let gy0 = select((hy - (s - 1)) / s, hy / s, hy >= 0);
+                    let gx1 = select((hx + 1 - (s - 1)) / s, (hx + 1) / s, hx + 1 >= 0);
+                    let gy1 = select((hy + 1 - (s - 1)) / s, (hy + 1) / s, hy + 1 >= 0);
+                    let ha = u32(wrap_coord(gx0, sw, mu, minu, maxu)) * SCALE + u32(hx - gx0 * s);
+                    let hb = u32(wrap_coord(gx1, sw, mu, minu, maxu)) * SCALE + u32(hx + 1 - gx1 * s);
+                    let va = u32(wrap_coord(gy0, sh, mv, minv, maxv)) * SCALE + u32(hy - gy0 * s);
+                    let vb = u32(wrap_coord(gy1, sh, mv, minv, maxv)) * SCALE + u32(hy + 1 - gy1 * s);
+                    t00 = target_texel(tex, ha, va, edge_mem);
+                    t10 = target_texel(tex, hb, va, edge_mem);
+                    t01 = target_texel(tex, ha, vb, edge_mem);
+                    t11 = target_texel(tex, hb, vb, edge_mem);
+                }
             } else if (kept || !DIRECT) {
                 t00 = unpack(decoded[dec + (ya << tw) + xa]);
                 t10 = unpack(decoded[dec + (ya << tw) + xb]);
@@ -370,9 +414,9 @@ fn shade(in: VOut) -> Shaded {
                 t01 = unpack(c.z);
                 t11 = unpack(c.w);
             }
-            let top = mix(t00, t10, fx);
-            let bottom = mix(t01, t11, fx);
-            t = floor(clamp(mix(top, bottom, fy) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+            let top = mix(t00, t10, wx);
+            let bottom = mix(t01, t11, wx);
+            t = floor(clamp(mix(top, bottom, wy) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
         }
         let tr = i32(t.x);
         let tg = i32(t.y);
@@ -498,8 +542,7 @@ fn shade(in: VOut) -> Shaded {
     return s;
 }
 
-@fragment
-fn fs(in: VOut) -> @location(0) vec4<f32> {
+fn colour_out(in: VOut) -> vec4<f32> {
     // the output alpha: the card's blend factor when the draw blends with the shape's alpha (the chip counts 0x80 as 1.0), else the alpha itself
     let s = shade(in);
     var out_a = s.alpha;
@@ -507,6 +550,42 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         out_a = s.factor;
     }
     return vec4<f32>(s.rgb, out_a);
+}
+
+@fragment
+fn fs(in: VOut) -> @location(0) vec4<f32> {
+    return colour_out(in);
+}
+
+// The chip's depth at a pixel is a whole number: the first corner's depth plus the whole part of the step to the pixel (gs.wgsl z_at). The card
+// interpolates the depth itself as a float in 0..1, where a float has no bits left below the chip's last one: it rounds where the chip cuts
+// down, so two shapes in one plane (a decal on a floor, drawn later with "greater or equal") come out apart by one. At the console's
+// resolution that does not show; at a higher one the samples between the console's pixels go to the wrong shape in whole rows (the road
+// through the pavement). These entries (_q) work it out as the chip does, from the first corner's whole depth (z0, the same at all three
+// corners) and the step to the pixel (dz, small, so the float keeps its fraction). They cost the card its early depth test, so they are used
+// only where needed (the inner resolution above 1).
+fn chip_depth(in: VOut) -> f32 {
+    let step = floor(in.dz);
+    var z = in.z0;
+    if (step >= 0.0) {
+        z = z + u32(min(step, f32(0xFFFFFFFFu - z)));
+    } else {
+        z = z - u32(min(-step, f32(z)));
+    }
+    return f32(min(z, 16777215u)) / 16777216.0;
+}
+
+struct QOut {
+    @location(0) c: vec4<f32>,
+    @builtin(frag_depth) d: f32,
+}
+
+@fragment
+fn fs_q(in: VOut) -> QOut {
+    var o: QOut;
+    o.c = colour_out(in);
+    o.d = chip_depth(in);
+    return o;
 }
 
 //DUAL_BEGIN
@@ -526,6 +605,22 @@ fn fs_dual(in: VOut) -> DualOut {
     o.f = vec4<f32>(s.factor, s.factor, s.factor, s.awrite);
     return o;
 }
+
+struct DualQOut {
+    @location(0) @blend_src(0) c: vec4<f32>,
+    @location(0) @blend_src(1) f: vec4<f32>,
+    @builtin(frag_depth) d: f32,
+}
+
+@fragment
+fn fs_dual_q(in: VOut) -> DualQOut {
+    let s = shade(in);
+    var o: DualQOut;
+    o.c = vec4<f32>(s.rgb, s.alpha);
+    o.f = vec4<f32>(s.factor, s.factor, s.factor, s.awrite);
+    o.d = chip_depth(in);
+    return o;
+}
 //DUAL_END
 
 // ---- the depth of a target loaded from graphics memory. A depth texture cannot be written by a compute shader, so a full-screen
@@ -542,6 +637,8 @@ fn fs_load_z(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
     let b = u32(view.z + 0.5) * STRIDE;
     var t: Tex;
     t.tf = Fmt(setups[b + 35u], setups[b + 36u], setups[b + 37u], setups[b + 38u], setups[b + 39u]);
-    let raw = raw_axes(t, axis_x(t, u32(pos.x)), axis_y(t, u32(pos.y)));
+    let px = u32(pos.x);
+    let py = u32(pos.y);
+    let raw = raw_axes_k(t, axis_x(t, px / SCALE), axis_y(t, py / SCALE), (py % SCALE) * SCALE + px % SCALE);
     return f32(raw & 0xFFFFFFu) / 16777216.0;
 }

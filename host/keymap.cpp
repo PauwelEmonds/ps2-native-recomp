@@ -168,6 +168,10 @@ const char *sharp_2d_word(int sharp) {
 
 std::string with_sharp_2d(const std::string &file_text, int sharp) { return with_line(file_text, "sharp2d", std::string("sharp_2d = ") + sharp_2d_word(sharp)); }
 
+std::string with_msaa(const std::string &file_text, bool on) { return with_line(file_text, "msaa", on ? "msaa = on" : "msaa = off"); }
+
+std::string with_widescreen(const std::string &file_text, bool on) { return with_line(file_text, "widescreen", on ? "widescreen = on" : "widescreen = off"); }
+
 bool is_reserved(int input) {
     return input == SDL_SCANCODE_F1 || input == SDL_SCANCODE_F2 || input == SDL_SCANCODE_F5 || input == SDL_SCANCODE_F8 || input == SDL_SCANCODE_F9 || input == SDL_SCANCODE_F11;
 }
@@ -292,6 +296,20 @@ void parse(const std::string &text, Config &config, std::vector<std::string> &pr
             else config.sharp_2d = found;
             continue;
         }
+        if (name == "msaa") {
+            const std::string v = squash(value);
+            if (v == "on" || v == "1" || v == "yes" || v == "4") config.msaa = 1;
+            else if (v == "off" || v == "0" || v == "no") config.msaa = 0;
+            else bad("msaa is on or off, ignored");
+            continue;
+        }
+        if (name == "widescreen") {
+            const std::string v = squash(value);
+            if (v == "on" || v == "1" || v == "yes") config.widescreen = 1;
+            else if (v == "off" || v == "0" || v == "no") config.widescreen = 0;
+            else bad("widescreen is on or off, ignored");
+            continue;
+        }
         if (name == "pace") {
             if (ps2::pace::parse(value)) config.pace = value;
             else bad("pace is 30, 20, 15, 60 or off, ignored");
@@ -394,6 +412,13 @@ std::string default_file_text() {
         "# before), sharp (the default: each texel keeps its colour, its edges stay smooth) or sharpest. Used when the game starts;\n"
         "# the quick menu (F1) writes it here. PS2_SHARP_2D (0, 1, 2), when it is set, wins over this line.\n"
         "# sharp_2d = sharp\n"
+        "\n# A wide picture (16:9) instead of the console's 4:3. A game with widescreen patches in its folder (widescreen.txt) then shows\n"
+        "# more to the sides; any other game is stretched. The quick menu (F1) changes it at once and writes it here; --widescreen wins.\n"
+        "# widescreen = off\n"
+        "\n# Smooth edges on 3D shapes: the graphics card draws them with 4 samples a pixel (multisampling). Only where the card draws\n"
+        "# (PS2_GPU_HW=1, as on Android, where it is on by default). Used when the game starts; the quick menu (F1) writes it here.\n"
+        "# PS2_GPU_HW_MSAA (4 or 0), when it is set, wins over this line.\n"
+        "# msaa = on\n"
         "\n# The picture pace, for a game that runs too fast because it moves on once per picture: 30 holds it to one new picture every\n"
         "# second TV refresh, as a real PS2 shows it (20: every third). 60 or off turns it off, also for a game the program paces by\n"
         "# itself. Used when the game starts. PS2_PACE, when it is set, wins over this line.\n"

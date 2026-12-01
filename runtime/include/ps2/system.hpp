@@ -57,6 +57,9 @@ struct Options {
     std::vector<Press> presses;
     std::vector<AxisPress> axis_presses;
     std::vector<Patch> patches;
+    // The game's widescreen patches (<game folder>/widescreen.txt, on Android PS2_WIDESCREEN_PATCHES; the --patches format): written every
+    // frame while `widescreen` is on; when it goes off, each word gets back what the game had written there last (system.cpp, apply_patches).
+    std::vector<Patch> wide_patches;
     std::function<void()> on_vblank;
     // Called about every 20 ms by the game's own thread while it waits for something long (a live translation, ee_live.cpp). Set by a window run
     // that has the game on the window thread (--frames-dir, PS2_ONE_THREAD): that thread must go on taking window messages, or Windows marks the
@@ -171,6 +174,9 @@ bool copy_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uin
 bool parse_press(const std::string &spec, Press &press);
 bool parse_axis(const std::string &spec, AxisPress &press);
 bool load_patches(const std::string &path);
+// Patch lines ("place address bytes value", hex address and value) separated by new lines or ';', '#' starts a comment; into
+// g_options.wide_patches. Returns how many were read.
+std::size_t add_widescreen_patches(const std::string &text);
 double gpu_busy_ms();
 void browser_yield();
 std::uint64_t frames_run();

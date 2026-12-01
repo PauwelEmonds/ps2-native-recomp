@@ -240,16 +240,54 @@ void time_frames() {
     }
 }
 
+void write_patch(std::uint32_t address, std::uint8_t bytes, std::uint64_t value) {
+    switch (bytes) {
+    case 1: st8(address, static_cast<std::uint8_t>(value)); break;
+    case 2: st16(address, static_cast<std::uint16_t>(value)); break;
+    case 4: st32(address, static_cast<std::uint32_t>(value)); break;
+    default: st64(address, value); break;
+    }
+}
+
+std::uint64_t read_patch(std::uint32_t address, std::uint8_t bytes) {
+    switch (bytes) {
+    case 1: return ld8(address);
+    case 2: return ld16(address);
+    case 4: return ld32(address);
+    default: return ld64(address);
+    }
+}
+
+// The widescreen patches follow g_options.widescreen, which the quick menu can change while the game runs: while it is on, each is written
+// every frame, and what the game wrote there in between is kept; once it is off, the game's own value goes back, once.
+void apply_wide_patches() {
+    static std::vector<std::uint64_t> game_value;
+    static std::vector<std::uint8_t> state;  // 0 never written, 1 written (game_value holds what was there), 2 given back
+    const auto &patches = g_options.wide_patches;
+    if (patches.empty()) return;
+    if (game_value.size() != patches.size()) game_value.assign(patches.size(), 0), state.assign(patches.size(), 0);
+    const bool on = g_options.widescreen;
+    for (std::size_t i = 0; i < patches.size(); ++i) {
+        const Patch &p = patches[i];
+        if (on) {
+            const std::uint64_t now = read_patch(p.address, p.bytes);
+            const std::uint64_t mask = p.bytes >= 8 ? ~0ull : (1ull << (8 * p.bytes)) - 1;
+            if (now != (p.value & mask)) game_value[i] = now;  // the game wrote it (or it is the first frame)
+            write_patch(p.address, p.bytes, p.value);
+            state[i] = 1;
+        } else if (state[i] == 1) {
+            write_patch(p.address, p.bytes, game_value[i]);
+            state[i] = 2;
+        }
+    }
+}
+
 void apply_patches(bool boot) {
     for (const Patch &p : g_options.patches) {
         if (boot ? p.place == 1 : p.place == 0) continue;
-        switch (p.bytes) {
-        case 1: st8(p.address, static_cast<std::uint8_t>(p.value)); break;
-        case 2: st16(p.address, static_cast<std::uint16_t>(p.value)); break;
-        case 4: st32(p.address, static_cast<std::uint32_t>(p.value)); break;
-        default: st64(p.address, p.value); break;
-        }
+        write_patch(p.address, p.bytes, p.value);
     }
+    if (!boot) apply_wide_patches();
 }
 
 // PS2_TRACK=address,length (hex, bytes of main memory): at every frame print the words of that range that changed since the
@@ -1112,6 +1150,25 @@ bool load_patches(const std::string &path) {
         g_options.patches.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
     std::fclose(f);
     return true;
+}
+
+std::size_t add_widescreen_patches(const std::string &text) {
+    std::size_t count = 0, at = 0;
+    while (at <= text.size()) {
+        std::size_t end = text.find_first_of(";\n", at);
+        if (end == std::string::npos) end = text.size();
+        std::string line = text.substr(at, end - at);
+        at = end + 1;
+        line = line.substr(0, line.find('#'));
+        unsigned place = 0, bytes = 0;
+        unsigned long address = 0;
+        unsigned long long value = 0;
+        if (std::sscanf(line.c_str(), "%u %lx %u %llx", &place, &address, &bytes, &value) != 4) continue;
+        if (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) continue;
+        g_options.wide_patches.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
+        ++count;
+    }
+    return count;
 }
 
 bool parse_axis(const std::string &spec, AxisPress &press) {

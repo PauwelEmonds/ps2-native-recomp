@@ -107,11 +107,11 @@ constexpr const char *kFont[95] = {
     "..... ..... .#... #.#.# ...#. ..... ..... .....",  // ~
 };
 
-constexpr int kEntries = 10;
-constexpr Command kCommands[kEntries] = {Command::resume,   Command::save,       Command::load, Command::look,        Command::scale,
-                                         Command::sharp_2d, Command::fullscreen, Command::keys, Command::change_keys, Command::quit};
+constexpr int kEntries = 12;
+constexpr Command kCommands[kEntries] = {Command::resume,     Command::save,       Command::load, Command::look,        Command::scale,         Command::sharp_2d,
+                                         Command::msaa,       Command::widescreen, Command::fullscreen, Command::keys, Command::change_keys, Command::quit};
 // the program's key for the same thing, shown dim at the right end of the entry
-constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "F11", "", "", ""};
+constexpr const char *kKeys[kEntries] = {"F1", "F5", "F8", "F2", "", "", "", "", "F11", "", "", ""};
 constexpr int kVisibleRows = 11;  // lines of the keys page shown at once; the page scrolls
 constexpr int kKeysPageChars = 58;
 
@@ -156,6 +156,10 @@ std::string entry_text(int i, const Values &v, bool quit_armed) {
         if (v.sharp_locked) return std::string("Text and menus: ") + name(v.sharp_now) + " (set by PS2_SHARP_2D)";
         return std::string("Text and menus:  < ") + name(v.sharp_next) + " >" + (v.sharp_next != v.sharp_now ? "  at the next start" : "");
     }
+    case Command::msaa:
+        if (v.msaa_locked) return std::string("Smooth 3D edges: ") + (v.msaa_now ? "on" : "off") + " (set by PS2_GPU_HW_MSAA)";
+        return std::string("Smooth 3D edges: ") + (v.msaa_next ? "on" : "off") + (v.msaa_next != v.msaa_now ? "  at the next start" : "");
+    case Command::widescreen: return std::string("Widescreen (16:9): ") + (v.widescreen ? "on" : "off");
     case Command::fullscreen: return std::string("Full screen: ") + (v.fullscreen ? "on" : "off");
     case Command::keys: return "Show keys";
     case Command::change_keys: return "Change keys";
@@ -240,7 +244,7 @@ Command Menu::choose() {
 Command Menu::side() const {
     if (page_ == Page::keys) return Command::none;
     const Command c = kCommands[selected_];
-    return c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::fullscreen ? c : Command::none;
+    return c == Command::look || c == Command::scale || c == Command::sharp_2d || c == Command::msaa || c == Command::widescreen || c == Command::fullscreen ? c : Command::none;
 }
 
 bool Menu::select_at(int x, int y) {

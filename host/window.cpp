@@ -159,6 +159,7 @@ bool g_scale_locked = false;  // PS2_SCALE was set before the start: keys.ini do
 // The filter of upscaled 2D art (PS2_SHARP_2D: 0 soft, 1 sharp, 2 sharpest), the same way: this run's and keys.ini's for the next start.
 int g_sharp_now = 1, g_sharp_next = 1;
 bool g_sharp_locked = false;
+bool g_msaa_now = false, g_msaa_next = false, g_msaa_locked = false;  // smooth 3D edges (PS2_GPU_HW_MSAA): this run's, the next start's, set by the variable
 // A short note drawn over the picture for a moment after the menu is closed ("Saved", "Loaded"): the menu asked for a quick save or load
 bool g_note_wanted = false;  // a save or load was asked by the menu: the next message about it is shown over the picture
 std::string g_note_text;  // not empty while the note is up
@@ -928,7 +929,11 @@ void menu_paint(bool show_again = true) {
         v.sharp_now = g_sharp_now;
         v.sharp_next = g_sharp_next;
         v.sharp_locked = g_sharp_locked;
+        v.msaa_now = g_msaa_now;
+        v.msaa_next = g_msaa_next;
+        v.msaa_locked = g_msaa_locked;
         v.fullscreen = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN;
+        v.widescreen = ps2::g_options.widescreen;
         if (g_menu.on_keys_page()) {
             for (int a = 0; a < keymap::kChangeableCount; ++a) v.key_rows.push_back({keymap::action_label(a), keymap::keys_text(g_keys, a)});
             v.key_note = g_key_note;
@@ -1123,6 +1128,26 @@ void menu_command(quickmenu::Command c, int step) {
         rewrite_keys_file([](const std::string &t) { return keymap::with_sharp_2d(t, g_sharp_next); }, "2D art filter");
         set_notice(std::string("Text and menus: ") + keymap::sharp_2d_word(g_sharp_next) + (g_sharp_next == g_sharp_now ? "" : ", used when the game starts the next time"));
         std::fprintf(stderr, "[menu] 2D art %s for the next start (this run: %s)\n", keymap::sharp_2d_word(g_sharp_next), keymap::sharp_2d_word(g_sharp_now));
+        break;
+    case Command::msaa:
+        if (g_msaa_locked) {
+            set_notice("Smooth 3D edges are set by PS2_GPU_HW_MSAA; remove it to choose here");
+            break;
+        }
+        g_msaa_next = !g_msaa_next;
+        g_keys.msaa = g_msaa_next ? 1 : 0;
+        rewrite_keys_file([](const std::string &t) { return keymap::with_msaa(t, g_msaa_next); }, "smooth 3D edges");
+        set_notice(std::string("Smooth 3D edges ") + (g_msaa_next ? "on" : "off") + (g_msaa_next == g_msaa_now ? "" : ", from the next start") +
+                   (ps2::os::env("PS2_GPU_HW") == "1" ? "" : " (only where the card draws: PS2_GPU_HW=1)"));
+        std::fprintf(stderr, "[menu] smooth 3D edges %s for the next start (this run: %s)\n", g_msaa_next ? "on" : "off", g_msaa_now ? "on" : "off");
+        break;
+    case Command::widescreen:
+        ps2::g_options.widescreen = !ps2::g_options.widescreen;
+        g_keys.widescreen = ps2::g_options.widescreen ? 1 : 0;
+        rewrite_keys_file([](const std::string &t) { return keymap::with_widescreen(t, ps2::g_options.widescreen); }, "widescreen");
+        set_notice(std::string("Widescreen ") + (ps2::g_options.widescreen ? "on" : "off") +
+                   (ps2::g_options.wide_patches.empty() && ps2::g_options.widescreen ? " (no widescreen.txt for this game: stretched)" : ""));
+        std::fprintf(stderr, "[menu] widescreen %s\n", ps2::g_options.widescreen ? "on" : "off");
         break;
     case Command::fullscreen: toggle_fullscreen(); break;
     case Command::change_keys: g_key_note.clear(); break;  // (the menu has switched to its keys page)
@@ -1420,7 +1445,9 @@ void poll() {
 }
 
 void show_pixels(const std::uint32_t *rgba, std::uint32_t w, std::uint32_t h) {
-    if (w != g_tex_w || h != g_tex_h) {
+    static bool wide = false;
+    if (w != g_tex_w || h != g_tex_h || wide != ps2::g_options.widescreen) {
+        wide = ps2::g_options.widescreen;
         if (g_texture) SDL_DestroyTexture(g_texture);
         g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, static_cast<int>(w), static_cast<int>(h));
         SDL_RenderSetLogicalSize(g_renderer, static_cast<int>(w), static_cast<int>(w) * (ps2::g_options.widescreen ? 9 : 3) / (ps2::g_options.widescreen ? 16 : 4));
@@ -1947,6 +1974,31 @@ bool open_window(bool fullscreen) {
     g_scale_now = std::clamp(std::atoi(ps2::os::env("PS2_SCALE").c_str()), 1, 4);
     g_scale_next = g_scale_now;
     ps2::set_video_scale(static_cast<std::uint32_t>(g_scale_now));
+    // Widescreen: --widescreen, else the 'widescreen' line of keys.ini, else on Android on for a game with widescreen patches (a phone's
+    // screen is wider than 16:9), off elsewhere. Set before the game starts: the console's settings it reads at boot say 16:9 too.
+    if (!ps2::g_options.widescreen) {
+#ifdef __ANDROID__
+        const bool wide_default = !ps2::g_options.wide_patches.empty();
+#else
+        const bool wide_default = false;
+#endif
+        ps2::g_options.widescreen = g_keys.widescreen >= 0 ? g_keys.widescreen == 1 : wide_default;
+        if (ps2::g_options.widescreen)
+            std::fprintf(stderr, "[video] widescreen on (%s)\n", g_keys.widescreen >= 0 ? g_keys_path.c_str() : "the default for a game with widescreen patches");
+    }
+    // Smooth 3D edges the same way: PS2_GPU_HW_MSAA, else the 'msaa' line of keys.ini, else on on Android (where the card draws: its tiled graphics
+    // chip keeps the samples in the tile, about 5 ms a picture on a Mali-G68), off elsewhere. hwdraw.cpp reads it when the card path starts.
+    g_msaa_locked = !ps2::os::env("PS2_GPU_HW_MSAA").empty();
+    if (!g_msaa_locked) {
+#ifdef __ANDROID__
+        const bool msaa_default = true;
+#else
+        const bool msaa_default = false;
+#endif
+        ps2::os::set_env("PS2_GPU_HW_MSAA", (g_keys.msaa >= 0 ? g_keys.msaa == 1 : msaa_default) ? "4" : "0");
+    }
+    g_msaa_now = ps2::os::env("PS2_GPU_HW_MSAA") == "4" || ps2::os::env("PS2_GPU_HW_MSAA") == "2";
+    g_msaa_next = g_msaa_locked ? g_msaa_now : (g_keys.msaa >= 0 ? g_keys.msaa == 1 : g_msaa_now);
     // the 2D art filter the same way: PS2_SHARP_2D, else the 'sharp_2d' line of keys.ini, else sharp (gpu.cpp reads it at its start)
     g_sharp_locked = !ps2::os::env("PS2_SHARP_2D").empty();
     if (!g_sharp_locked && g_keys.sharp_2d >= 0) ps2::os::set_env("PS2_SHARP_2D", std::to_string(g_keys.sharp_2d));
